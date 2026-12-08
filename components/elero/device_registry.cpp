@@ -4,6 +4,7 @@
 #include <cinttypes>
 #include <esp_timer.h>
 #include "device_registry.h"
+#include "device_record.h"
 #include "state_snapshot.h"
 #include "elero.h"
 #include "overloaded.h"
@@ -20,6 +21,7 @@ static const char *const TAG = "elero.registry";
 bool DeviceRegistry::enqueue_or_warn_(Device &dev, uint8_t cmd_byte,
                                       uint8_t packets, uint8_t type,
                                       const char *context, std::span<const uint8_t> channels) {
+    if (!dev.default_control_link()) return false;
     type = dev.config.wire_packet_type(cmd_byte, type);
     if (dev.sender.enqueue(dev.config.wire_command(cmd_byte), packets, type,
                            channels, cmd_byte == packet::command::STOP)) {
@@ -38,7 +40,9 @@ bool DeviceRegistry::enqueue_check_(Device &dev, const char *context) {
 }
 
 void DeviceRegistry::cancel_pending_commands_(Device &dev) {
-    cancel_pending_commands_(dev.config.src_address, dev.config.channel, dev.config.dst_address);
+    dev.for_each_control_link([&](ControlLink link) {
+        cancel_pending_commands_(link.transmitter(), link.channel(), dev.config.dst_address);
+    });
 }
 
 void DeviceRegistry::cancel_pending_commands_(uint32_t transmitter, uint8_t channel, uint32_t receiver) {
@@ -56,7 +60,7 @@ void DeviceRegistry::cancel_pending_commands_(uint32_t transmitter, uint8_t chan
 
 void DeviceRegistry::init_preferences() {
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        prefs_[i] = global_preferences->make_preference<NvsDeviceConfig>(
+        legacy_prefs_[i] = global_preferences->make_preference<NvsDeviceConfig>(
             fnv1_hash("elero_device") + i);
     }
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
@@ -113,15 +117,30 @@ void DeviceRegistry::restore_all() {
 
     size_t restored = 0;
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        NvsDeviceConfig cfg{};
-        if (prefs_[i].load(&cfg) && cfg.is_valid()) {
-            init_device(slots_[i], cfg);
-            ++restored;
-            ESP_LOGI(TAG, "Restored %s '%s' at 0x%06" PRIx32 " (slot %zu)",
-                     device_type_str(cfg.type), cfg.name,
-                     cfg.dst_address, i);
+        DeviceRecord record;
+        const auto result = DeviceRecordStore::load(i, record);
+        auto &cfg = record.config;
+        if (result == ESP_ERR_NVS_NOT_FOUND) {
+            if (!legacy_prefs_[i].load(&cfg) || !DeviceRecordStore::valid_config(cfg)) continue;
+            record.routes = legacy_control_routes(cfg);
+            if (cfg.is_cover()) {
+                cfg.src_address = 0;
+                cfg.channel = 0;
+            }
+        } else if (result != ESP_OK) {
+            unreadable_slots_.set(i);
+            ESP_LOGE(TAG, "Cannot read device slot %zu (%d)", i, result);
+            continue;
+        } else if (cfg.version == 0) {
+            continue;
         }
+        cfg.updated_at = std::max<uint32_t>(1, cfg.updated_at);
+        init_device(slots_[i], cfg, std::move(record.routes));
+        ++restored;
+        ESP_LOGI(TAG, "Restored %s '%s' at 0x%06" PRIx32 " (slot %zu)",
+                 device_type_str(cfg.type), cfg.name, cfg.dst_address, i);
     }
+    slots_restored_ = true;
 
     size_t restored_groups = 0;
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
@@ -181,69 +200,111 @@ void DeviceRegistry::setup_adapters() {
 // CRUD
 // ═════════════════════════════════════════════════════════════════════════════
 
-Device *DeviceRegistry::upsert(const NvsDeviceConfig &config) {
-    // Try to find existing device with same address+type
+Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<ControlRoutes> routes) {
+    if (!DeviceRecordStore::valid_config(config) || config.dst_address > 0xffffff ||
+        config.src_address > 0xffffff || (routes && !config.is_cover())) return nullptr;
+
     Device *existing = find(config.dst_address, config.type);
+    Device *slot = existing ? existing : find_free_slot_();
+    if (!slot) {
+        ESP_LOGE(TAG, "No free device slot for 0x%06" PRIx32, config.dst_address);
+        return nullptr;
+    }
+
+    auto stored = config;
+    if (!routes) {
+        routes = existing ? existing->control_routes : ControlRoutes{};
+        // The legacy edit form supplies one route. Keep any other known links.
+        const auto link = ControlLink::from(config.src_address, config.channel);
+        if (config.is_cover() && link.valid()) {
+            if (!routes->contains(link) && !routes->add(link)) return nullptr;
+            routes->select(link);
+        }
+    }
+    if (config.is_cover()) {
+        stored.src_address = 0;
+        stored.channel = 0;
+    }
+    if (!save_device_(slot_index(*slot), stored, *routes)) return nullptr;
+
     if (existing) {
-        // Queued requests retain their original RF selectors. Cancel using the
-        // old identity before replacing it, including groups owned by peers.
-        // Tilt-only edits apply to later requests; accepted press/release cycles
-        // and unrelated movement must finish with their captured settings.
-        if (existing->config.src_address != config.src_address ||
-            existing->config.channel != config.channel ||
+        auto route = routes->selected();
+        const auto light_link = ControlLink::from(config.src_address, config.channel);
+        if (config.is_light() && light_link.valid()) route = light_link;
+        // Edits can replace the RF configuration or disable the device. Cancel
+        // queued work using the old identity, including groups owned by peers.
+        if (existing->default_control_link() != route ||
             existing->config.is_step_mode() != config.is_step_mode() ||
             (existing->config.is_enabled() && !config.is_enabled())) {
             cancel_pending_commands_(*existing);
         }
-        update_device_config(*existing, config);
-        persist(*existing);
-        notify_config_changed_(*existing);
-        // A capability change can add state topics without changing the motor's
-        // state. Replay the snapshot after discovery, including false/zero values.
-        if (existing->rf.last_seen_ms != 0) {
-            notify_state_changed_(*existing, millis(), true);
+        update_device_config(*existing, stored, std::move(*routes));
+        if (existing->is_cover() && !existing->default_control_link()) {
+            std::get<CoverDevice>(existing->logic).target_position = cover_sm::NO_TARGET;
         }
+        notify_config_changed_(*existing);
+        // A capability change can add state topics without changing the motor's state.
+        if (existing->rf.last_seen_ms != 0) notify_state_changed_(*existing, millis(), true);
         if (!existing->is_remote()) notify_handset_routes_changed_();
         ESP_LOGI(TAG, "Updated %s '%s' at 0x%06" PRIx32,
-                 device_type_str(config.type), config.name, config.dst_address);
+                 device_type_str(stored.type), stored.name, stored.dst_address);
         return existing;
     }
 
-    // Find a free slot
-    Device *slot = find_free_slot_();
-    if (!slot) {
-        ESP_LOGE(TAG, "No free slot for %s at 0x%06" PRIx32,
-                 device_type_str(config.type), config.dst_address);
-        return nullptr;
-    }
-
-    init_device(*slot, config);
-    if (config.type == DeviceType::COVER) assign_poll_stagger_();
-    persist(*slot);
+    init_device(*slot, stored, std::move(*routes));
+    if (stored.is_cover()) assign_poll_stagger_();
     notify_added_(*slot);
     notify_state_changed_(*slot, millis());
     if (!slot->is_remote()) notify_handset_routes_changed_();
     ESP_LOGI(TAG, "Added %s '%s' at 0x%06" PRIx32 " (slot %zu)",
-             device_type_str(config.type), config.name,
-             config.dst_address, slot_index(*slot));
+             device_type_str(stored.type), stored.name, stored.dst_address, slot_index(*slot));
     return slot;
+}
+
+bool DeviceRegistry::add_control_link(Device &cover, ControlLink link, bool select) {
+    if (!cover.active || !cover.is_cover() || find(cover.config.dst_address, DeviceType::COVER) != &cover) return false;
+    auto routes = cover.control_routes;
+    if (routes.contains(link)) return !select || select_control_link(cover, link);
+    if (!routes.add(link)) return false;
+    if (select) routes.select(link);
+    return save_control_routes_(cover, std::move(routes));
+}
+
+bool DeviceRegistry::select_control_link(Device &cover, ControlLink link) {
+    if (!cover.active || !cover.is_cover() || find(cover.config.dst_address, DeviceType::COVER) != &cover) return false;
+    if (cover.control_routes.selected() == link) return true;
+    auto routes = cover.control_routes;
+    if (!routes.select(link)) return false;
+    return save_control_routes_(cover, std::move(routes));
+}
+
+bool DeviceRegistry::forget_control_link(Device &cover, ControlLink link) {
+    if (!cover.active || !cover.is_cover() || find(cover.config.dst_address, DeviceType::COVER) != &cover) return false;
+    auto routes = cover.control_routes;
+    if (!routes.forget(link)) return false;
+    return save_control_routes_(cover, std::move(routes));
+}
+
+bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
+    auto config = cover.config;
+    if (!save_device_(slot_index(cover), config, routes)) return false;
+    update_device_config(cover, config, std::move(routes));
+    if (!cover.default_control_link()) std::get<CoverDevice>(cover.logic).target_position = cover_sm::NO_TARGET;
+    notify_config_changed_(cover);
+    notify_handset_routes_changed_();
+    return true;
 }
 
 bool DeviceRegistry::remove(uint32_t address, DeviceType type) {
     Device *dev = find(address, type);
     if (!dev) return false;
 
+    NvsDeviceConfig empty{};
+    empty.version = 0;
+    if (!save_device_(slot_index(*dev), empty, {})) return false;
+
     ESP_LOGI(TAG, "Removing %s at 0x%06" PRIx32, device_type_str(type), address);
     notify_removed_(*dev);
-
-    // Clear NVS (only when persistence is enabled)
-    if (nvs_enabled_ && prefs_initialized_) {
-        size_t idx = slot_index(*dev);
-        NvsDeviceConfig empty{};
-        empty.version = 0;  // Mark as invalid
-        prefs_[idx].save(&empty);
-    }
-
     deactivate_device(*dev);
     if (type != DeviceType::REMOTE) notify_handset_routes_changed_();
     prune_device_from_groups_(address);
@@ -332,8 +393,13 @@ Device *DeviceRegistry::find(uint32_t address) {
 // COMMAND DISPATCH
 // ═════════════════════════════════════════════════════════════════════════════
 
-bool DeviceRegistry::command_cover_action(Device &dev, const char *action_name) {
+bool DeviceRegistry::command_cover_action(Device &dev, const char *action_name, std::string *error) {
     if (!dev.active || !dev.is_cover() || action_name == nullptr) return false;
+    if (!dev.default_control_link()) {
+        if (error != nullptr) *error = SELECT_ROUTE_MESSAGE;
+        ESP_LOGW(TAG, "0x%06" PRIx32 ": %s", dev.config.dst_address, SELECT_ROUTE_MESSAGE);
+        return false;
+    }
     if (strcmp(action_name, action::STEP_UP) == 0) return step_cover(dev, true);
     if (strcmp(action_name, action::STEP_DOWN) == 0) return step_cover(dev, false);
     const uint8_t command = elero_action_to_command(action_name);
@@ -387,7 +453,7 @@ static void apply_cover_step(Device &dev, uint32_t now) {
 }
 
 bool DeviceRegistry::step_cover(Device &dev, bool up) {
-    if (!dev.active || !dev.is_cover()) return false;
+    if (!dev.active || !dev.is_cover() || !dev.default_control_link()) return false;
     // Explicit steps bypass movement mode and command overrides. Both phases
     // use channel addressing; no angle or lift position is inferred from a pulse.
     if (!dev.sender.enqueue_short_press(up ? packet::command::UP : packet::command::DOWN)) return false;
@@ -403,7 +469,11 @@ static void apply_cover_stop(Device &dev, uint32_t now) {
 }
 
 bool DeviceRegistry::command_cover(Device &dev, uint8_t cmd_byte) {
-    if (!dev.is_cover()) return false;
+    if (!dev.active || !dev.is_cover()) return false;
+    if (!dev.default_control_link()) {
+        ESP_LOGW(TAG, "0x%06" PRIx32 ": %s", dev.config.dst_address, SELECT_ROUTE_MESSAGE);
+        return false;
+    }
 
     uint32_t now = millis();
 
@@ -452,6 +522,10 @@ bool DeviceRegistry::set_cover_position(Device &dev, float target) {
     if (!dev.active || !dev.is_cover() || !dev.config.is_enabled() ||
         !std::isfinite(target) || target < cover_sm::POSITION_CLOSED || target > cover_sm::POSITION_OPEN)
         return false;
+    if (!dev.default_control_link()) {
+        ESP_LOGW(TAG, "0x%06" PRIx32 ": %s", dev.config.dst_address, SELECT_ROUTE_MESSAGE);
+        return false;
+    }
     const auto ctx = cover_context(dev.config);
     if (!cover_sm::has_position_tracking(ctx)) return false;
 
@@ -718,7 +792,9 @@ bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t
     }
 
     DeviceType group_type = devices[0] != nullptr ? devices[0]->config.type : DeviceType::COVER;
-    uint32_t src_addr = devices[0] != nullptr ? devices[0]->config.src_address : 0;
+    const auto lead_route = devices[0] != nullptr ? devices[0]->default_control_link() : std::nullopt;
+    if (!lead_route) return false;
+    const auto src_addr = lead_route->transmitter();
     if (group_type != DeviceType::COVER &&
         (cmd_byte == packet::command::FULL_UP || cmd_byte == packet::command::FULL_DOWN)) return false;
     for (size_t i = 0; i < count; ++i) {
@@ -730,9 +806,9 @@ bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t
             ESP_LOGW(TAG, "command_group: device[%zu] has mixed type", i);
             return false;
         }
-        if (devices[i]->config.src_address != src_addr) {
-            ESP_LOGW(TAG, "command_group: device[%zu] has different src_address (0x%06" PRIx32 " vs 0x%06" PRIx32 ")",
-                     i, devices[i]->config.src_address, src_addr);
+        const auto route = devices[i]->default_control_link();
+        if (!route || route->transmitter() != src_addr) {
+            ESP_LOGW(TAG, "command_group: device[%zu] does not use remote 0x%06" PRIx32, i, src_addr);
             return false;
         }
     }
@@ -759,7 +835,7 @@ bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t
     uint8_t channels[packet::GROUP_MAX_DESTS]{};
     size_t channel_count = 0;
     for (size_t i = 0; i < count; ++i) {
-        const auto channel = devices[i]->config.channel;
+        const auto channel = devices[i]->default_control_link()->channel();
         if (std::find(channels, channels + channel_count, channel) == channels + channel_count) {
             channels[channel_count++] = channel;
         }
@@ -795,7 +871,7 @@ bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t
                  size_t pos = 0;
                  for (size_t i = 0; i < count && pos < sizeof(buf) - 4; ++i) {
                      if (i > 0) buf[pos++] = ',';
-                     pos += snprintf(buf + pos, sizeof(buf) - pos, "%d", devices[i]->config.channel);
+                     pos += snprintf(buf + pos, sizeof(buf) - pos, "%d", devices[i]->default_control_link()->channel());
                  }
                  return buf;
              }());
@@ -824,14 +900,20 @@ bool DeviceRegistry::command_saved_group(const char *id, uint8_t cmd_byte, std::
             if (error != nullptr) *error = "Group contains unknown, disabled or non-controllable device";
             return false;
         }
+        const auto route = dev->default_control_link();
+        if (!route) {
+            if (error != nullptr) *error = SELECT_ROUTE_MESSAGE;
+            return false;
+        }
+        const auto transmitter = route->transmitter();
         members[i] = dev;
 
         size_t bucket_idx = 0;
         for (; bucket_idx < bucket_count; ++bucket_idx) {
-            if (bucket_src_addrs[bucket_idx] == dev->config.src_address) break;
+            if (bucket_src_addrs[bucket_idx] == transmitter) break;
         }
         if (bucket_idx == bucket_count) {
-            bucket_src_addrs[bucket_count] = dev->config.src_address;
+            bucket_src_addrs[bucket_count] = transmitter;
             bucket_counts[bucket_count] = 0;
             ++bucket_count;
         }
@@ -852,7 +934,7 @@ bool DeviceRegistry::command_saved_group(const char *id, uint8_t cmd_byte, std::
         size_t count = 0;
         for (uint8_t i = 0; i < group->member_count; ++i) {
             Device *dev = members[i];
-            if (dev->config.src_address == bucket_src_addrs[b]) {
+            if (dev->default_control_link()->transmitter() == bucket_src_addrs[b]) {
                 bucket_devices[count++] = dev;
             }
         }
@@ -1159,14 +1241,14 @@ size_t DeviceRegistry::count_groups() const {
 // PERSISTENCE
 // ═════════════════════════════════════════════════════════════════════════════
 
-void DeviceRegistry::persist(Device &dev, size_t slot_idx) {
-    if (!prefs_initialized_ || slot_idx >= MAX_DEVICES) return;
-    dev.config.updated_at = millis();
-    prefs_[slot_idx].save(&dev.config);
-}
-
-void DeviceRegistry::persist(Device &dev) {
-    persist(dev, slot_index(dev));
+bool DeviceRegistry::save_device_(size_t index, NvsDeviceConfig &config, const ControlRoutes &routes) {
+    if (!nvs_enabled_) return true;
+    if (!slots_restored_ || unreadable_slots_.test(index)) return false;
+    config.updated_at = std::max<uint32_t>(1, millis());
+    const auto result = DeviceRecordStore::save(index, config, routes);
+    if (result == ESP_OK) return true;
+    ESP_LOGE(TAG, "Cannot save device slot %zu (%d)", index, result);
+    return false;
 }
 
 void DeviceRegistry::persist_group_(const NvsGroupConfig &group, size_t slot_idx) {
@@ -1181,8 +1263,8 @@ void DeviceRegistry::persist_group_(const NvsGroupConfig &group, size_t slot_idx
 // ═════════════════════════════════════════════════════════════════════════════
 
 Device *DeviceRegistry::find_free_slot_() {
-    for (auto &dev : slots_) {
-        if (!dev.active) return &dev;
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        if (!slots_[i].active && !unreadable_slots_.test(i)) return &slots_[i];
     }
     return nullptr;
 }
@@ -1208,9 +1290,6 @@ bool DeviceRegistry::validate_group_(const NvsGroupConfig &config, std::string *
     DeviceType derived_type = DeviceType::REMOTE;
     uint32_t seen[NVS_GROUP_MAX_MEMBERS]{};
     size_t seen_count = 0;
-    uint32_t src_addrs[NVS_GROUP_MAX_MEMBERS]{};
-    uint8_t src_counts[NVS_GROUP_MAX_MEMBERS]{};
-    size_t src_count = 0;
 
     for (uint8_t i = 0; i < config.member_count; ++i) {
         uint32_t address = config.device_ids[i];
@@ -1233,20 +1312,6 @@ bool DeviceRegistry::validate_group_(const NvsGroupConfig &config, std::string *
             derived_type = dev->config.type;
         } else if (dev->config.type != derived_type) {
             return fail("Group cannot mix cover and light devices");
-        }
-
-        size_t src_idx = 0;
-        for (; src_idx < src_count; ++src_idx) {
-            if (src_addrs[src_idx] == dev->config.src_address) break;
-        }
-        if (src_idx == src_count) {
-            src_addrs[src_count] = dev->config.src_address;
-            src_counts[src_count] = 0;
-            ++src_count;
-        }
-        ++src_counts[src_idx];
-        if (src_counts[src_idx] > packet::GROUP_MAX_DESTS) {
-            return fail("Too many group members for one remote");
         }
     }
     return true;
@@ -1365,7 +1430,7 @@ GroupStateSnapshot DeviceRegistry::group_snapshot(const NvsGroupConfig &group, u
                 break;
             }
         }
-        if (member == nullptr || member->is_remote() || !member->config.is_enabled()) return {};
+        if (member == nullptr || !member->config.is_enabled() || !member->default_control_link()) return {};
         if (i == 0) state.type = member->type();
         else if (member->type() != state.type) return {};
         if (member->is_cover()) {

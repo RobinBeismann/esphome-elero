@@ -313,7 +313,7 @@ class DeviceRegistryTest : public ::testing::Test {
         {
             DeviceRegistry previous_boot;
             previous_boot.set_nvs_enabled(true);
-            previous_boot.init_preferences();
+            previous_boot.restore_all();
             for (const auto &cfg : configs) {
                 ASSERT_NE(previous_boot.upsert(cfg), nullptr);
             }
@@ -513,6 +513,124 @@ TEST_F(DeviceRegistryTest, UpsertDuplicate_UpdatesConfigInPlace) {
     EXPECT_STREQ(dev2->config.name, "Updated Cover");
     EXPECT_EQ(registry_.count_active(), 1u);
     EXPECT_EQ(adapter_.config_changed.size(), 1u);
+}
+
+TEST_F(DeviceRegistryTest, ReleasedPreferenceKeepsChannelZeroAndCanBeDeleted) {
+    auto old = make_cover_config(0xA831E5, "Saved cover");
+    old.channel = 0;
+    old.ha_device_class = 2;
+    old.set_step_mode(true);
+    old.set_step_tilt(true);
+    old.open_duration_ms = 12345;
+    old.supports_tilt = 1;
+    old.updated_at = 17;
+    auto preference = preferences_.make_preference<NvsDeviceConfig>(esphome::fnv1_hash("elero_device") + 7);
+    ASSERT_TRUE(preference.save(&old));
+
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    auto *cover = registry_.find(old.dst_address, DeviceType::COVER);
+    ASSERT_NE(cover, nullptr);
+    EXPECT_EQ(registry_.slot_index(*cover), 7u);
+    EXPECT_STREQ(cover->config.name, "Saved cover");
+    EXPECT_EQ(cover->config.ha_device_class, 2);
+    EXPECT_EQ(cover->config.open_duration_ms, 12345u);
+    EXPECT_TRUE(cover->config.is_step_tilt());
+    EXPECT_TRUE(preferences_.blobs.empty());
+    ASSERT_TRUE(registry_.command_cover(*cover, pkt::command::UP));
+    const auto commands = drain_commands(*cover);
+    ASSERT_GT(commands.size(), 1u);
+    EXPECT_EQ(commands[1].src_addr, old.src_address);
+    EXPECT_EQ(commands[1].channel, 0);
+    EXPECT_EQ(commands[1].payload[4], pkt::command::FULL_UP);
+
+    ASSERT_TRUE(registry_.remove(old.dst_address, DeviceType::COVER));
+    DeviceRegistry restarted;
+    restarted.set_nvs_enabled(true);
+    restarted.restore_all();
+    EXPECT_EQ(restarted.find(old.dst_address, DeviceType::COVER), nullptr);
+    NvsDeviceConfig downgrade;
+    ASSERT_TRUE(preference.load(&downgrade));
+    EXPECT_EQ(std::memcmp(&old, &downgrade, sizeof(old)), 0);
+}
+
+TEST_F(DeviceRegistryTest, SaveAndRestartKeepLinksAndOneDefault) {
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    auto *cover = add_cover();
+    ASSERT_NE(cover, nullptr);
+    const auto first = *cover->default_control_link();
+    const auto second = ControlLink::from(0xABC123, 0);
+    ASSERT_TRUE(registry_.add_control_link(*cover, second));
+    EXPECT_EQ(cover->default_control_link(), first);
+    ASSERT_TRUE(registry_.command_cover(*cover, pkt::command::UP));
+    ASSERT_TRUE(registry_.select_control_link(*cover, second));
+    auto queued = drain_commands(*cover);
+    ASSERT_FALSE(queued.empty());
+    EXPECT_EQ(queued.front().src_addr, first.transmitter());
+    EXPECT_EQ(queued.front().channel, first.channel());
+
+    DeviceRegistry restarted;
+    restarted.set_nvs_enabled(true);
+    restarted.restore_all();
+    auto *restored = restarted.find(cover->config.dst_address, DeviceType::COVER);
+    ASSERT_NE(restored, nullptr);
+    ASSERT_EQ(restored->control_routes.links().size(), 2u);
+    EXPECT_TRUE(restored->control_routes.contains(first));
+    ASSERT_EQ(restored->default_control_link(), second);
+    ASSERT_TRUE(restarted.command_cover(*restored, pkt::command::DOWN));
+    queued = drain_commands(*restored);
+    ASSERT_GT(queued.size(), 1u);
+    EXPECT_EQ(queued[1].src_addr, second.transmitter());
+    EXPECT_EQ(queued[1].channel, second.channel());
+    EXPECT_EQ(queued[1].payload[4], pkt::command::DOWN);
+
+    ASSERT_TRUE(restarted.forget_control_link(*restored, second));
+    EXPECT_TRUE(restored->control_routes.contains(first));
+    EXPECT_FALSE(restored->default_control_link());
+    std::string error;
+    EXPECT_FALSE(restarted.command_cover_action(*restored, "up", &error));
+    EXPECT_EQ(error, "Select a default remote for this cover");
+    EXPECT_TRUE(drain_commands(*restored).empty());
+
+    DeviceRegistry without_default;
+    without_default.set_nvs_enabled(true);
+    without_default.restore_all();
+    auto *routeless = without_default.find(cover->config.dst_address, DeviceType::COVER);
+    ASSERT_NE(routeless, nullptr);
+    EXPECT_FALSE(routeless->default_control_link());
+    EXPECT_EQ(routeless->control_routes.links().size(), 1u);
+    EXPECT_TRUE(routeless->control_routes.contains(first));
+    EXPECT_TRUE(drain_commands(*routeless).empty());
+}
+
+TEST_F(DeviceRegistryTest, InterruptedSaveKeepsPreviousCompleteRecord) {
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    auto *cover = add_cover();
+    ASSERT_NE(cover, nullptr);
+    const auto first = *cover->default_control_link();
+    const auto second = ControlLink::from(0xABC123, 2);
+    ASSERT_TRUE(registry_.add_control_link(*cover, second));
+    adapter_.clear();
+    preferences_.fail_blob_commit = true;
+    EXPECT_FALSE(registry_.select_control_link(*cover, second));
+    EXPECT_EQ(cover->default_control_link(), first);
+    EXPECT_TRUE(adapter_.config_changed.empty());
+
+    DeviceRegistry restarted;
+    restarted.set_nvs_enabled(true);
+    restarted.restore_all();
+    auto *restored = restarted.find(cover->config.dst_address, DeviceType::COVER);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->default_control_link(), first);
+    EXPECT_EQ(restored->control_routes.links().size(), 2u);
+    EXPECT_TRUE(restored->control_routes.contains(second));
+
+    preferences_.fail_blob_commit = false;
+    ASSERT_TRUE(registry_.select_control_link(*cover, second));
+    EXPECT_EQ(adapter_.config_changed.size(), 1u);
+    EXPECT_EQ(cover->default_control_link(), second);
 }
 
 TEST_F(DeviceRegistryTest, Remove_NotifiesBeforeDeactivation) {
@@ -1400,6 +1518,7 @@ TEST_F(DeviceRegistryTest, StopAfterChannelUpdateDoesNotReplayOldMovement) {
     ASSERT_TRUE(registry_.command_cover(*dev, pkt::command::UP));
 
     auto updated = dev->config;
+    updated.src_address = dev->default_control_link()->transmitter();
     updated.channel = 2;
     ASSERT_EQ(registry_.upsert(updated), dev);
     ASSERT_TRUE(registry_.command_cover(*dev, pkt::command::STOP));
@@ -1434,6 +1553,7 @@ TEST_F(DeviceRegistryTest, SourceUpdateCancelsOldGroupTargetAndPreservesOtherMem
 
     auto updated = edited->config;
     updated.src_address = 0xABCDEF;
+    updated.channel = edited->default_control_link()->channel();
     ASSERT_EQ(registry_.upsert(updated), edited);
     lead->sender.complete_tx_attempt(hub.attempt, true);
     EXPECT_EQ(lead->sender.state(), CommandSender::State::WAIT_DELAY);
@@ -1442,7 +1562,7 @@ TEST_F(DeviceRegistryTest, SourceUpdateCancelsOldGroupTargetAndPreservesOtherMem
     const auto remaining = drain_commands(*lead);
     ASSERT_EQ(remaining.size(), 4u);  // Lead's UP x3, CHECK.
     for (const auto &cmd : remaining) {
-        EXPECT_EQ(cmd.src_addr, lead->config.src_address);
+        EXPECT_EQ(cmd.src_addr, lead->default_control_link()->transmitter());
         EXPECT_EQ(cmd.channel, 1);
         if (cmd.type == pkt::msg_type::BUTTON) {
             ASSERT_EQ(cmd.num_dests, 1);
