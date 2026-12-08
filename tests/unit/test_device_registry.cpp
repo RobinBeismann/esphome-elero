@@ -1640,12 +1640,18 @@ TEST_F(DeviceRegistryTest, ChannelRemovalWaitsForTimedStopOfEveryCoverOnItsRoute
                  "Wait for the gateway to send STOP before removing this channel.");
 
     radio.accepts_requests = true;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 10 && moving->sender.has_pending_stop(); ++i) {
         mock_time_.advance(10);
         tick_registry();
     }
+    ASSERT_FALSE(moving->sender.has_pending_stop());
+    EXPECT_EQ(std::ranges::count_if(radio.commands, [&](const EleroCommand &command) {
+        return command.dst_addr == expected[1] && command.src_addr == TEST_GATEWAY_ADDRESS &&
+               command.channel == 7 && command.payload[4] == pkt::command::STOP;
+    }), 3);
     ASSERT_TRUE(registry_.set_cover_position(*alternate, 0.75f));
-    ASSERT_EQ(hub_.remove_gateway_channel(link, expected), nullptr);
+    const auto *error = hub_.remove_gateway_channel(link, expected);
+    ASSERT_EQ(error, nullptr) << error;
 
     // A movement cannot add a timed STOP to this route while removal is queued.
     EXPECT_FALSE(registry_.set_cover_position(*idle, 0.25f));
