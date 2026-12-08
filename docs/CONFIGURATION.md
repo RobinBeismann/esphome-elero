@@ -119,8 +119,9 @@ handheld link first.
 3. On the handheld, select the working channel. For TempoTel 2, press UP,
    DOWN, and P together for 3 seconds. Start pairing only if the selected
    blind is the only one that moves.
-4. As the blind moves in each direction, confirm UP and DOWN in the web UI
-   within one second after movement starts.
+4. Start with the first direction the blind moves. In the web UI, confirm
+   each direction within one second after movement starts. Repeat a
+   confirmation if necessary.
 5. Use **Test UP** or **Test DOWN**. Select **Send STOP** while the blind moves.
 6. If the selected blind moved and stopped, confirm the result and save the
    gateway link. To make this link the default, select the checkbox before

@@ -35,6 +35,8 @@ const char *learn_in_state_str(LearnInState state) {
       return "pair_p2";
     case LearnInState::PAIR_P3:
       return "pair_p3";
+    case LearnInState::PAIR_WAIT_DIRECTION:
+      return "pair_wait_direction";
     case LearnInState::PAIR_WAIT_UP:
       return "pair_wait_up";
     case LearnInState::PAIR_WAIT_DOWN:
@@ -64,6 +66,7 @@ bool LearnInManager::is_active() const {
   switch (state()) {
     case LearnInState::WAIT_UP:
     case LearnInState::WAIT_DOWN:
+    case LearnInState::PAIR_WAIT_DIRECTION:
     case LearnInState::PAIR_WAIT_UP:
     case LearnInState::PAIR_WAIT_DOWN:
     case LearnInState::PAIR_TEST:
@@ -189,7 +192,7 @@ void LearnInManager::begin_pairing_phase_(LearnInState phase) {
       command_.payload[1] = 0x01;
       command_.program_layout = ProgramLayout::TRAINING_MARKER;
       delay_ms = program::PHASE_THREE_DELAY_MS;
-      next = PAIR_WAIT_UP;
+      next = PAIR_WAIT_DIRECTION;
       break;
     default:
       return;
@@ -201,14 +204,28 @@ bool LearnInManager::confirm_gateway_direction(uint32_t session, bool up) {
   using enum LearnInState;
   if (!gateway_session_active_(session)) return false;
   const LearnInState phase = state();
-  if (!(phase == PAIR_WAIT_DOWN || phase == PAIR_TEST || (phase == PAIR_WAIT_UP && up))) return false;
+  const auto sending = up ? PAIR_WAIT_UP : PAIR_WAIT_DOWN;
+  LearnInState next;
+  switch (phase) {
+    case PAIR_WAIT_DIRECTION:
+      next = up ? PAIR_WAIT_DOWN : PAIR_WAIT_UP;
+      break;
+    case PAIR_WAIT_UP:
+    case PAIR_WAIT_DOWN:
+      next = sending == phase ? PAIR_TEST : phase;
+      break;
+    case PAIR_TEST:
+      next = PAIR_TEST;
+      break;
+    default:
+      return false;
+  }
 
   command_.type = packet::program::TRAINING_TYPE;
   command_.payload[0] = 0;
   command_.payload[1] = 1;
   command_.payload[4] = up ? packet::command::UP : packet::command::DOWN;
   command_.program_layout = ProgramLayout::STANDARD;
-  const auto next = phase != PAIR_TEST && up ? PAIR_WAIT_DOWN : PAIR_TEST;
   state_ = Sending{PAIR_CONFIRMING, next, get_time_provider().millis()};
   return true;
 }

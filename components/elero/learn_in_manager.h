@@ -55,6 +55,7 @@ enum class LearnInState : uint8_t {
   PAIR_P1,
   PAIR_P2,
   PAIR_P3,
+  PAIR_WAIT_DIRECTION,
   PAIR_WAIT_UP,
   PAIR_WAIT_DOWN,
   PAIR_CONFIRMING,

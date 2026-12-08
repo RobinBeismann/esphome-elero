@@ -55,7 +55,7 @@ export function GatewayPairingPanel() {
     })
   }
 
-  const directionStep = session.state === 'pair_wait_up' || session.state === 'pair_wait_down' || session.state === 'pair_test'
+  const directionStep = session.state === 'pair_wait_direction' || session.state === 'pair_wait_up' || session.state === 'pair_wait_down' || session.state === 'pair_test'
   const test = session.state === 'pair_test' || session.state === 'pair_can_save'
   const canSend = connected.value && !session.busy
 
@@ -118,11 +118,13 @@ export function GatewayPairingPanel() {
             {session.busy && <p>Sending the pairing step.</p>}
             {directionStep && (
               <>
-                <p>Watch the blind. Press the button for its direction within one second after it starts to move.</p>
+                <p>Watch the blind. Confirm each direction within one second after it starts to move. Start with the direction you see first.</p>
+                {session.state === 'pair_wait_up' && <p>UP confirmation is still required.</p>}
+                {session.state === 'pair_wait_down' && <p>DOWN confirmation is still required.</p>}
                 {session.state === 'pair_test' && <p>If the blind continues to move up and down, repeat the direction steps before the test.</p>}
                 <div className="flex flex-wrap gap-2">
                   <Button onClick={() => send('confirm_up')} disabled={!canSend} variant="secondary">Confirm UP</Button>
-                  <Button onClick={() => send('confirm_down')} disabled={!canSend || session.state === 'pair_wait_up'} variant="secondary">Confirm DOWN</Button>
+                  <Button onClick={() => send('confirm_down')} disabled={!canSend} variant="secondary">Confirm DOWN</Button>
                 </div>
               </>
             )}
