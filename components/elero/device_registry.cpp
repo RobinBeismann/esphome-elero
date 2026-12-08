@@ -59,10 +59,6 @@ void DeviceRegistry::cancel_pending_commands_(uint32_t transmitter, uint8_t chan
 // ═════════════════════════════════════════════════════════════════════════════
 
 void DeviceRegistry::init_preferences() {
-    for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        legacy_prefs_[i] = global_preferences->make_preference<NvsDeviceConfig>(
-            fnv1_hash("elero_device") + i);
-    }
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
         group_prefs_[i] = global_preferences->make_preference<NvsGroupConfig>(
             fnv1_hash(nvs_pref_key::GROUP) + i);
@@ -115,32 +111,59 @@ void DeviceRegistry::restore_all() {
         init_preferences();
     }
 
-    size_t restored = 0;
+    const uint32_t legacy_first_key = fnv1_hash("elero_device");
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         DeviceRecord record;
-        const auto result = DeviceRecordStore::load(i, record);
+        auto result = DeviceRecordStore::load(i, record);
+        const bool legacy = result == ESP_ERR_NVS_NOT_FOUND;
+        const uint32_t legacy_key = legacy_first_key + static_cast<uint32_t>(i);
         auto &cfg = record.config;
-        if (result == ESP_ERR_NVS_NOT_FOUND) {
-            if (!legacy_prefs_[i].load(&cfg) || !DeviceRecordStore::valid_config(cfg)) continue;
-            record.routes = legacy_control_routes(cfg);
-            if (cfg.is_cover()) {
-                cfg.src_address = 0;
-                cfg.channel = 0;
+        if (legacy) result = DeviceRecordStore::load_legacy(legacy_key, cfg);
+        if (result == ESP_ERR_NVS_NOT_FOUND) continue;
+        if (result != ESP_OK) {
+            invalid_device_slots_.set(i);
+            if (legacy) {
+                ESP_LOGE(TAG, "Cannot read legacy device slot %zu (esphome/%" PRIu32 ", error %d)",
+                         i, legacy_key, result);
+            } else {
+                ESP_LOGE(TAG, "Cannot read device slot %zu (elero_devices/%zu, error %d)", i, i, result);
             }
-        } else if (result != ESP_OK) {
-            unreadable_slots_.set(i);
-            ESP_LOGE(TAG, "Cannot read device slot %zu (%d)", i, result);
             continue;
-        } else if (cfg.version == 0) {
-            continue;
+        }
+        if (cfg.version == 0) continue;
+        if (legacy && cfg.is_cover()) {
+            record.routes = legacy_control_routes(cfg);
+            cfg.src_address = 0;
+            cfg.channel = 0;
         }
         cfg.updated_at = std::max<uint32_t>(1, cfg.updated_at);
         init_device(slots_[i], cfg, std::move(record.routes));
-        ++restored;
-        ESP_LOGI(TAG, "Restored %s '%s' at 0x%06" PRIx32 " (slot %zu)",
-                 device_type_str(cfg.type), cfg.name, cfg.dst_address, i);
+    }
+
+    // Scan all readable records before hiding conflicts. A later copy can
+    // have the same identity as more than one earlier slot.
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        const auto &left = slots_[i];
+        if (!left.active) continue;
+        for (size_t j = i + 1; j < MAX_DEVICES; ++j) {
+            const auto &right = slots_[j];
+            if (right.active && left.config.type == right.config.type &&
+                left.config.dst_address == right.config.dst_address) {
+                invalid_device_slots_.set(i);
+                invalid_device_slots_.set(j);
+                ESP_LOGE(TAG, "Duplicate %s 0x%06" PRIx32 " in device slots %zu and %zu",
+                         device_type_str(left.config.type), left.config.dst_address, i, j);
+            }
+        }
+    }
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        if (invalid_device_slots_.test(i) && slots_[i].active) deactivate_device(slots_[i]);
     }
     slots_restored_ = true;
+    if (invalid_device_slots_.any()) {
+        ESP_LOGE(TAG, "Device storage is read-only. Repair the listed records and restart, "
+                     "or restore a backup on a gateway with empty storage");
+    }
 
     size_t restored_groups = 0;
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
@@ -179,7 +202,7 @@ void DeviceRegistry::restore_all() {
     }
 
     ESP_LOGI(TAG, "Restored %zu devices and %zu groups from NVS (%zu covers, %zu lights, %zu remotes)",
-             restored, restored_groups,
+             count_active(), restored_groups,
              count_active(DeviceType::COVER),
              count_active(DeviceType::LIGHT),
              count_active(DeviceType::REMOTE));
@@ -212,8 +235,7 @@ static bool reject_edit_during_cover_stop(const Device &dev) {
 }
 
 Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<ControlRoutes> routes) {
-    if (!DeviceRecordStore::valid_config(config) || config.dst_address > 0xffffff ||
-        config.src_address > 0xffffff || (routes && !config.is_cover())) return nullptr;
+    if (!DeviceRecordStore::valid_config(config) || (routes && !config.is_cover())) return nullptr;
 
     Device *existing = find(config.dst_address, config.type);
     Device *slot = existing ? existing : find_free_slot_();
@@ -1256,7 +1278,7 @@ size_t DeviceRegistry::count_groups() const {
 
 bool DeviceRegistry::save_device_(size_t index, NvsDeviceConfig &config, const ControlRoutes &routes) {
     if (!nvs_enabled_) return true;
-    if (!slots_restored_ || unreadable_slots_.test(index)) return false;
+    if (!can_save_devices()) return false;
     config.updated_at = std::max<uint32_t>(1, millis());
     const auto result = DeviceRecordStore::save(index, config, routes);
     if (result == ESP_OK) return true;
@@ -1277,7 +1299,7 @@ void DeviceRegistry::persist_group_(const NvsGroupConfig &group, size_t slot_idx
 
 Device *DeviceRegistry::find_free_slot_() {
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        if (!slots_[i].active && !unreadable_slots_.test(i)) return &slots_[i];
+        if (!slots_[i].active && !invalid_device_slots_.test(i)) return &slots_[i];
     }
     return nullptr;
 }
