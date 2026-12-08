@@ -346,7 +346,8 @@ class DeviceRegistryTest : public ::testing::Test {
 
 TEST_F(DeviceRegistryTest, HandsetPressKeepsItsChannelAndSendsOneSharedShortPress) {
     mock_time_.advance(1000);
-    registry_.init_preferences();
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
     auto first = make_cover_config(0x100001);
     auto second = make_cover_config(0x100002);
     auto third = make_cover_config(0x100003);
@@ -390,9 +391,31 @@ TEST_F(DeviceRegistryTest, HandsetPressKeepsItsChannelAndSendsOneSharedShortPres
     EXPECT_EQ(registry_.handset_channel(handset.dst_address), 7);
 }
 
+TEST_F(DeviceRegistryTest, HandsetUsesItsLinkWhenAnotherTransmitterIsTheDefault) {
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    const auto config = make_cover_config(0x100001);
+    auto *cover = registry_.upsert(config);
+    ASSERT_NE(cover, nullptr);
+    NvsDeviceConfig handset{};
+    handset.type = DeviceType::REMOTE;
+    handset.dst_address = 0xb00003;
+    ASSERT_NE(registry_.upsert(handset), nullptr);
+    const auto alternate = ControlLink::from(handset.dst_address, 6);
+    ASSERT_TRUE(registry_.add_control_link(*cover, alternate));
+    ASSERT_TRUE(registry_.command_handset(handset.dst_address, 6, "full_up"));
+    const auto sent = drain_commands(*cover);
+    ASSERT_FALSE(sent.empty());
+    EXPECT_EQ(sent.front().src_addr, handset.dst_address);
+    EXPECT_EQ(sent.front().channel, 6);
+    EXPECT_EQ(sent.front().dst_addr, config.dst_address);
+    EXPECT_EQ(cover->default_control_link(), ControlLink::from(config.src_address, config.channel));
+}
+
 TEST_F(DeviceRegistryTest, ExplicitHandsetCommandsUseKnownTargetsAndKeepManualSelection) {
     mock_time_.advance(1000);
-    registry_.init_preferences();
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
     auto first = make_cover_config(0x100001);
     auto second = make_cover_config(0x100002);
     auto third = make_cover_config(0x100003);

@@ -498,7 +498,7 @@ TEST_F(MqttCoverTest, HandsetDiscoveryAndCommandsUseSavedChannels) {
     auto *light = add_light();
     NvsDeviceConfig remote{};
     remote.type = DeviceType::REMOTE;
-    remote.dst_address = cover->config.src_address;
+    remote.dst_address = cover->default_control_link()->transmitter();
     remote.set_name("Handheld");
     ASSERT_NE(registry_.upsert(remote), nullptr);
 
