@@ -42,7 +42,7 @@ class DeviceRecordStore {
       return ESP_ERR_NVS_INVALID_LENGTH;
     }
     const auto &config = header.config;
-    if ((config.version != 0 && !valid_config(config)) ||
+    if ((!is_tombstone(config) && !valid_config(config)) ||
         ((!config.is_cover() || config.version == 0) && header.link_count != 0) ||
         (config.is_cover() && (config.src_address != 0 || config.channel != 0))) {
       return ESP_ERR_NVS_INVALID_LENGTH;
@@ -56,6 +56,23 @@ class DeviceRecordStore {
     }
     if (header.selected != ControlRoutes::NO_SELECTION) routes.select(routes.links()[header.selected]);
     record = {config, std::move(routes)};
+    return ESP_OK;
+  }
+
+  // The released ESP32 ESPHome preference backend stores flash preferences
+  // under their decimal uint32 key in this namespace. Reading the blob directly
+  // distinguishes a free slot from a failed read or a different record size.
+  static esp_err_t load_legacy(uint32_t key, NvsDeviceConfig &config) {
+    Handle handle;
+    auto result = nvs_open("esphome", NVS_READONLY, &handle.value);
+    if (result != ESP_OK) return result;
+    const auto name = slot_key(key);
+    size_t size = sizeof(config);
+    result = nvs_get_blob(handle.value, name.data(), &config, &size);
+    if (result != ESP_OK) return result;
+    if (size != sizeof(config) || (!is_tombstone(config) && !valid_config(config))) {
+      return ESP_ERR_NVS_INVALID_LENGTH;
+    }
     return ESP_OK;
   }
 
@@ -77,6 +94,7 @@ class DeviceRecordStore {
 
   static bool valid_config(const NvsDeviceConfig &config) {
     return config.is_valid() && (config.is_cover() || config.is_light() || config.is_remote()) &&
+           config.dst_address <= 0xffffff && config.src_address <= 0xffffff &&
            config.name[NVS_NAME_MAX - 1] == '\0';
   }
 
@@ -98,6 +116,10 @@ class DeviceRecordStore {
     nvs_handle_t value{};
     ~Handle() { if (value) nvs_close(value); }
   };
+
+  static bool is_tombstone(const NvsDeviceConfig &config) {
+    return config.version == 0 && config.dst_address == 0;
+  }
 
   static std::array<char, 16> slot_key(size_t slot) {
     std::array<char, 16> key;

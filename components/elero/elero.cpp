@@ -42,7 +42,7 @@ const char *Elero::start_gateway_pairing(uint32_t receiver, uint32_t handheld,
   const uint32_t gateway = gateway_address();
   if (gateway == 0) return "The gateway address is not available.";
   if (gateway == handheld) return "Select the link for the physical handheld.";
-  if (registry_ == nullptr || !registry_->is_nvs_enabled()) {
+  if (registry_ == nullptr || !registry_->can_save_devices()) {
     return "Device storage is not available.";
   }
   const auto *cover = registry_->find(receiver, DeviceType::COVER);

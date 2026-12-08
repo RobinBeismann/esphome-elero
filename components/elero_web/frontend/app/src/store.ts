@@ -296,8 +296,6 @@ export function addRfPacket(pkt: RfPacketWithTimestamp) {
       } else if (target.type !== 'remote') {
         mut().set(address, {
           ...target,
-          remote: target.remote || pkt.src,
-          channel: target.remote ? target.channel : pkt.channel,
           pairings: mergePairings(target.pairings, pairing),
         })
       }
