@@ -200,6 +200,17 @@ void DeviceRegistry::setup_adapters() {
 // CRUD
 // ═════════════════════════════════════════════════════════════════════════════
 
+static bool reject_edit_during_cover_stop(const Device &dev) {
+    const auto *cover = std::get_if<CoverDevice>(&dev.logic);
+    if (cover == nullptr || (cover->target_position == cover_sm::NO_TARGET && !dev.sender.has_pending_stop())) {
+        return false;
+    }
+
+    ESP_LOGW(TAG, "0x%06" PRIx32 ": Wait until the cover stops before changing its route or movement settings",
+             dev.config.dst_address);
+    return true;
+}
+
 Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<ControlRoutes> routes) {
     if (!DeviceRecordStore::valid_config(config) || config.dst_address > 0xffffff ||
         config.src_address > 0xffffff || (routes && !config.is_cover())) return nullptr;
@@ -225,23 +236,27 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<Cont
         stored.src_address = 0;
         stored.channel = 0;
     }
-    if (!save_device_(slot_index(*slot), stored, *routes)) return nullptr;
-
+    bool cancel_queued_work = false;
     if (existing) {
         auto route = routes->selected();
         const auto light_link = ControlLink::from(config.src_address, config.channel);
         if (config.is_light() && light_link.valid()) route = light_link;
-        // Edits can replace the RF configuration or disable the device. Cancel
-        // queued work using the old identity, including groups owned by peers.
-        if (existing->default_control_link() != route ||
+        cancel_queued_work = existing->default_control_link() != route ||
             existing->config.is_step_mode() != config.is_step_mode() ||
-            (existing->config.is_enabled() && !config.is_enabled())) {
-            cancel_pending_commands_(*existing);
-        }
+            (existing->config.is_enabled() && !config.is_enabled());
+        const bool changes_stop = cancel_queued_work ||
+            existing->config.configured_command(packet::command::STOP) != config.configured_command(packet::command::STOP) ||
+            existing->config.open_duration_ms != config.open_duration_ms ||
+            existing->config.close_duration_ms != config.close_duration_ms;
+        if (changes_stop && reject_edit_during_cover_stop(*existing)) return nullptr;
+    }
+    if (!save_device_(slot_index(*slot), stored, *routes)) return nullptr;
+
+    if (existing) {
+        // Cancel queued work using the old settings, including work queued
+        // by another device on a shared channel.
+        if (cancel_queued_work) cancel_pending_commands_(*existing);
         update_device_config(*existing, stored, std::move(*routes));
-        if (existing->is_cover() && !existing->default_control_link()) {
-            std::get<CoverDevice>(existing->logic).target_position = cover_sm::NO_TARGET;
-        }
         notify_config_changed_(*existing);
         // A capability change can add state topics without changing the motor's state.
         if (existing->rf.last_seen_ms != 0) notify_state_changed_(*existing, millis(), true);
@@ -286,10 +301,10 @@ bool DeviceRegistry::forget_control_link(Device &cover, ControlLink link) {
 }
 
 bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
+    if (cover.default_control_link() != routes.selected() && reject_edit_during_cover_stop(cover)) return false;
     auto config = cover.config;
     if (!save_device_(slot_index(cover), config, routes)) return false;
     update_device_config(cover, config, std::move(routes));
-    if (!cover.default_control_link()) std::get<CoverDevice>(cover.logic).target_position = cover_sm::NO_TARGET;
     notify_config_changed_(cover);
     notify_handset_routes_changed_();
     return true;
@@ -297,7 +312,7 @@ bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
 
 bool DeviceRegistry::remove(uint32_t address, DeviceType type) {
     Device *dev = find(address, type);
-    if (!dev) return false;
+    if (!dev || reject_edit_during_cover_stop(*dev)) return false;
 
     NvsDeviceConfig empty{};
     empty.version = 0;
@@ -760,7 +775,7 @@ bool DeviceRegistry::command_handset(uint32_t transmitter, std::optional<uint8_t
     const bool stop = action->command == packet::command::STOP;
     if (stop || action_id == action::OFF) {
         for (size_t i = 0; i < plan.count; ++i) {
-            cancel_pending_commands_(transmitter, *channel, plan.targets[i].device->config.dst_address);
+            cancel_pending_commands_(*plan.targets[i].device);
         }
     }
     const uint32_t now = millis();
@@ -1123,6 +1138,7 @@ void DeviceRegistry::loop_cover_(Device &dev, CoverDevice &cover, uint32_t now) 
     // 2. Poll if due — single packet suffices (blind is mains-powered, always
     //    listening). If missed, retry via normal poll interval.
     bool moving = cover_sm::is_moving(cover.state);
+    if (!moving && !dev.sender.has_pending_commands()) cover.target_position = cover_sm::NO_TARGET;
     if (cover.poll.should_poll(now, moving)) {
         if (enqueue_check_(dev, "loop_cover(poll)")) {
             cover.poll.on_poll_queued(now);
@@ -1150,15 +1166,12 @@ void DeviceRegistry::loop_cover_(Device &dev, CoverDevice &cover, uint32_t now) 
         // Don't send stop for fully open/closed — the blind handles those endpoints
         if (at_target && cover.target_position > cover_sm::POSITION_CLOSED && cover.target_position < cover_sm::POSITION_OPEN) {
             cancel_pending_commands_(dev);
-            (void) enqueue_or_warn_(dev, packet::command::STOP,
-                                    packet::button::PACKETS,
-                                    packet::msg_type::COMMAND,
-                                    "loop_cover(target_stop)");
-            (void) enqueue_check_(dev, "loop_cover(target_stop)");
-            cover.last_motion_command_us = esp_timer_get_time();
-            cover.state = cover_sm::on_command(cover.state, packet::command::STOP, now, ctx);
-            state_type_changed = true;
-            cover.target_position = cover_sm::NO_TARGET;  // Clear target
+            if (enqueue_or_warn_(dev, packet::command::STOP, packet::button::PACKETS,
+                                 packet::msg_type::COMMAND, "loop_cover(target_stop)")) {
+                (void) enqueue_check_(dev, "loop_cover(target_stop)");
+                apply_cover_stop(dev, now);
+                state_type_changed = true;
+            }
         }
     }
 
