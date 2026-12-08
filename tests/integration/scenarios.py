@@ -1087,9 +1087,7 @@ class Suite:
             )
             self.processes.append(process)
 
-    async def restart_firmware(self, *, reload_api=True, mqtt_topics=()):
-        restart_started = time.monotonic()
-        log_offset = (self.path / "firmware.log").stat().st_size
+    async def wait_preference_writes(self):
         # Preferences writes are buffered by ESPHome. A hard reset before the
         # configured write interval is a power-loss test, not a normal reboot.
         started = (await self.radio("ping"))["sim_ns"]
@@ -1098,6 +1096,20 @@ class Suite:
             return (await self.radio("ping"))["sim_ns"] - started >= 2_000_000_000
 
         await wait_for(flushed_interval, "ESPHome preference write interval", timeout=60)
+
+    async def wait_native_api_connection(self, log_offset):
+        async def reconnected():
+            with (self.path / "firmware.log").open() as log:
+                log.seek(log_offset)
+                return any("Home Assistant " in line and ": connected" in line for line in log)
+
+        # Cached Home Assistant states do not establish a new API session.
+        await wait_for(reconnected, "new Home Assistant API session", timeout=150)
+
+    async def restart_firmware(self, *, reload_api=True, mqtt_topics=()):
+        restart_started = time.monotonic()
+        log_offset = (self.path / "firmware.log").stat().st_size
+        await self.wait_preference_writes()
         cursor = len((await command("docker", "logs", "broker")).splitlines()) if self.mode == "mqtt" else 0
         # The emulator's hard reset preserves the emulated flash and exercises
         # the ROM, bootloader, NVS restore and adapter construction again.
@@ -1124,14 +1136,7 @@ class Suite:
                 entry = next(e for e in entries if e["domain"] == "esphome")
                 await self.http("POST", f"/api/config/config_entries/entry/{entry['entry_id']}/reload")
 
-            async def reconnected():
-                with (self.path / "firmware.log").open() as log:
-                    log.seek(log_offset)
-                    return any("Home Assistant " in line and ": connected" in line for line in log)
-
-            # A chip reset can leave HA's old TCP connection apparently alive.
-            # Cached HA states alone do not establish a new API session.
-            await wait_for(reconnected, "new Home Assistant API session after reset", timeout=150)
+            await self.wait_native_api_connection(log_offset)
         self.record(
             "timing",
             {
@@ -1529,15 +1534,18 @@ class Suite:
         original_id = self.entities["cover"]
         custom_id = "cover.rfc003_preserved_blind"
         rows = await self.ha_ws("config/entity_registry/list")
-        registry_id = next(e["id"] for e in rows if e["entity_id"] == original_id)
+        original_row = next(row for row in rows if row["entity_id"] == original_id)
+        registry_id = original_row["id"]
         await self.ha_ws("config/entity_registry/update", entity_id=original_id, new_entity_id=custom_id)
         self.entities["cover"] = custom_id
         await self.expect_state(custom_id, "closed")
         await self.clear_tx()
         await self.service(custom_id, "open_cover")
         await self.expect_tx(0x20, address=COVER)
-        await self.restart_firmware()
+        await self.wait_preference_writes()
         await self.stop_radio()
+        if self.mode == "native":
+            await self.expect_state(custom_id, "unavailable", timeout=120)
         # Replace only app0 in the emulator's committed flash image. The partition
         # table, NVS and OTA selection bytes stay in their previous locations.
         app = (WORK / "tests" / f"{self.image}-upgrade.bin").read_bytes()
@@ -1545,6 +1553,8 @@ class Suite:
         with self.flash.open("r+b") as flash:
             flash.seek(0x10000)
             flash.write(app)
+        log_offset = (self.path / "firmware.log").stat().st_size
+        broker_cursor = len((await command("docker", "logs", "broker")).splitlines()) if self.mode == "mqtt" else 0
         await self.launch_radio()
         await wait_for(self.radio_ready, "upgraded firmware on the same emulated chip", timeout=240)
         after = await self.firmware({"type": "export_config"}, "config_snapshot")
@@ -1580,15 +1590,27 @@ class Suite:
                     "channel": record["channel"],
                 }, current
         assert before["groups"] == after["groups"]
-        await self.restart_firmware()
+        if self.mode == "native":
+            await self.wait_native_api_connection(log_offset)
+        else:
+            await self.wait_mqtt_commands(broker_cursor, after["devices"], groups=after["groups"])
+            await self.wait_mqtt_dispatch()
+
+        async def migrated_cover():
+            rows = await self.ha_ws("config/entity_registry/list")
+            row = next((row for row in rows if row["id"] == registry_id), None)
+            if row is None or row["entity_id"] != custom_id:
+                return None
+            if self.mode == "native" and (not row["device_id"] or row["device_id"] == original_row["device_id"]):
+                return None
+            return row
+
+        row = await wait_for(migrated_cover, "original cover registry row after reconnect", timeout=60)
         await self.seed_receivers()
-        rows = await self.ha_ws("config/entity_registry/list")
-        row = next(e for e in rows if e["id"] == registry_id)
-        assert row["entity_id"] == custom_id, row
         await self.clear_tx()
         await self.service(custom_id, "open_cover")
         await self.expect_tx(0x20, address=COVER)
-        self.record("preserved_entity", row)
+        self.record("preserved_entity", {**row, "previous_device_id": original_row["device_id"], "api_reload": False})
         self.record("upgraded_devices", list(observed.values()))
         # Link an alternate transmitter, select it through HA, restart and
         # operate the original customized entity on its new default route.
