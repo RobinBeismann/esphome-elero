@@ -313,7 +313,7 @@ class Suite:
         self.event_task = asyncio.create_task(collect())
 
     async def wait_mqtt_commands(self, cursor, configs, *, groups=(), extra_topics=()):
-        topics = set(extra_topics)
+        topics: set[str] = set(extra_topics)
         for config in configs:
             if not config.get("enabled", True):
                 continue
@@ -382,6 +382,9 @@ class Suite:
             assert result.get("success"), result
             return result["result"]
 
+    def primary_entity_owner(self, kind, name):
+        return name if self.mode == "mqtt" or kind == "cover" else "Elero E2E"
+
     async def inventory(self, extra=(), groups=()):
         """Check the live Elero inventory separately from retained HA registry rows."""
         domain = "mqtt" if self.mode == "mqtt" else "esphome"
@@ -402,9 +405,11 @@ class Suite:
                     expected.append(("sensor", name, owner))
                 else:
                     expected.extend(("sensor", f"{name} {label}", owner) for label in ("RSSI", "Last command"))
+                expected.extend((("select", "Channel", name), ("sensor", "Last channel heard", name)))
                 continue
-            expected.append((kind, name, owner))
+            expected.append((kind, name, self.primary_entity_owner(kind, name)))
             if kind == "cover":
+                expected.append(("select", "Default remote", name))
                 expected.extend(
                     ("button", action if self.mode == "mqtt" else f"{name} {action}", owner) for action in ACTIONS
                 )
@@ -436,7 +441,10 @@ class Suite:
         assert len(hub_ids) == 1, hub_ids
         hub_id = hub_ids.pop()
         used_devices = {e["device_id"] for e in live}
-        assert len(used_devices) == (1 + len(DEVICES) + len(extra) if self.mode == "mqtt" else 1), used_devices
+        child_devices = sum(
+            self.mode == "mqtt" or config["device_type"] in ("cover", "remote") for config in [*DEVICES, *extra]
+        )
+        assert len(used_devices) == 1 + child_devices, used_devices
         if self.mode == "mqtt":
             for device_id in used_devices - {hub_id}:
                 assert devices[device_id]["via_device_id"] == hub_id, devices[device_id]
@@ -607,7 +615,7 @@ class Suite:
             ("plain", "cover", "Plain Blind"),
             ("group", "cover", "Test Group"),
         ):
-            owner = name if self.mode == "mqtt" and key != "group" else "Elero E2E"
+            owner = "Elero E2E" if key == "group" else self.primary_entity_owner(kind, name)
             self.entities[key] = after[(kind, name, owner)]["entity_id"]
         await self.seed_receivers(transition_lights=True)
         new = next(e for e in await self.ha_ws("config_entries/get") if e["domain"] == domain)
@@ -644,7 +652,7 @@ class Suite:
 
         async def discovery(enabled):
             if self.mode == "mqtt":
-                for config, count in zip(configs, (8, 4, 1), strict=True):
+                for config, count in zip(configs, (9, 4, 3), strict=True):
                     await self.retained_discovery(
                         int(config["dst_address"], 16), count if enabled else 0, config["device_type"]
                     )
@@ -655,7 +663,7 @@ class Suite:
         await settle(configs)
         added = await self.wait_inventory(configs)
         temporary = {k: v for k, v in added.items() if k not in baseline}
-        assert len(temporary) == (13 if self.mode == "mqtt" else 14), temporary
+        assert len(temporary) == (16 if self.mode == "mqtt" else 17), temporary
         snapshot = await self.firmware({"type": "export_config"}, "config_snapshot")
         assert all(
             any(
@@ -685,7 +693,7 @@ class Suite:
         assert await self.wait_inventory(configs) == added
         await discovery(True)
         for config, service, cmd in ((configs[0], "open_cover", 0x20), (configs[1], "turn_on", 0x20)):
-            owner = config["name"] if self.mode == "mqtt" else "Elero E2E"
+            owner = self.primary_entity_owner(config["device_type"], config["name"])
             entity = added[(config["device_type"], config["name"], owner)]["entity_id"]
             await self.clear_tx()
             await self.service(entity, service)
@@ -756,14 +764,14 @@ class Suite:
             by_id = {e["id"]: e for e in entities}
             states = {v["entity_id"]: v for v in await self.http("GET", "/api/states")}
             for old, new in zip(configs, renamed, strict=True):
-                owner = old["name"] if self.mode == "mqtt" else "Elero E2E"
+                name = old["name"]
                 originals = [
                     (k, v)
                     for k, v in before.items()
-                    if k[2] == owner and (k[1] == old["name"] or k[1].startswith(old["name"] + " "))
+                    if k[2] == name
+                    or (self.mode == "native" and k[2] == "Elero E2E" and (k[1] == name or k[1].startswith(name + " ")))
                 ]
-                if self.mode == "mqtt":
-                    originals = [(k, v) for k, v in before.items() if k[2] == owner]
+                assert originals, old
                 errors = []
                 for key, identity in originals:
                     current = by_id.get(identity["id"])
@@ -1820,10 +1828,14 @@ class Suite:
                 await peer.wait_mqtt_commands(0, backup["devices"], groups=backup["groups"])
             await peer.restart_firmware()
             restored = await peer.firmware(export, "config_snapshot")
-            expected = [
-                dict(d, movement_mode="standard", tilt_mode="preset") if d["device_type"] == "cover" else d
-                for d in backup["devices"]
-            ]
+            expected = []
+            for entry in backup["devices"]:
+                saved = dict(entry)
+                if saved["device_type"] == "cover":
+                    link = {field: saved.pop(field) for field in ("src_address", "channel")}
+                    saved.update(links=[link], default_link=0, movement_mode="standard", tilt_mode="preset")
+                expected.append(saved)
+            assert restored["snapshot_version"] == 3, restored
             assert restored["devices"] == expected, restored
             assert all(backup[k] == restored[k] for k in ("hub", "groups")), restored
             if self.mode == "native":
