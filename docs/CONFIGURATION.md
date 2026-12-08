@@ -127,7 +127,9 @@ handheld link first.
    you save.
 
 If you cancel, restart the gateway, or let the session expire before you save,
-the gateway keeps its saved links. The blind can keep the new link.
+the gateway keeps its saved links. The radio discards pairing requests that
+still wait in its queue. A frame that the radio already took can finish. The
+blind can keep the new link.
 
 To restore from a backup (or migrate from older YAML): Hub → Backup & Restore → **Restore from backup**.
 

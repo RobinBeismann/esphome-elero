@@ -99,8 +99,7 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
   command_.channel = request.channel;
   packets_per_step_ = request.packets;
   command_.payload[1] = packet::button::SINGLE_PAYLOAD_2;
-  session_start_ms_ = get_time_provider().millis();
-  session_timeout_ms_ = request.session_timeout_ms;
+  session_window_ = {get_time_provider().millis(), request.session_timeout_ms};
   begin_step_(packet::command::PROGRAM, LearnInState::PROGRAMMING, LearnInState::WAIT_UP);
   return true;
 }
@@ -157,8 +156,7 @@ bool LearnInManager::start_gateway_pairing(uint32_t receiver, uint32_t gateway_a
   command_.src_addr = gateway_address;
   command_.channel = channel;
   packets_per_step_ = packet::program::PACKETS;
-  session_start_ms_ = get_time_provider().millis();
-  session_timeout_ms_ = ELERO_GATEWAY_PAIRING_TIMEOUT_MS;
+  session_window_ = {get_time_provider().millis(), ELERO_GATEWAY_PAIRING_TIMEOUT_MS};
   begin_pairing_phase_(LearnInState::PAIR_P1);
   return true;
 }
@@ -253,7 +251,7 @@ bool LearnInManager::gateway_session_active_(uint32_t session) {
 }
 
 bool LearnInManager::expire_(uint32_t now) {
-  if (now - session_start_ms_ < session_timeout_ms_) return false;
+  if (!session_window_.expired(now)) return false;
   finish_(LearnInState::TIMED_OUT);
   ESP_LOGW(TAG, "Learn-in session timed out");
   return true;
