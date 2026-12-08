@@ -287,11 +287,12 @@ bool DeviceRegistry::forget_control_link(Device &cover, ControlLink link) {
 
 bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
     auto config = cover.config;
+    const bool links_changed = !std::ranges::equal(cover.control_routes.links(), routes.links());
     if (!save_device_(slot_index(cover), config, routes)) return false;
     update_device_config(cover, config, std::move(routes));
     if (!cover.default_control_link()) std::get<CoverDevice>(cover.logic).target_position = cover_sm::NO_TARGET;
-    notify_config_changed_(cover);
-    notify_handset_routes_changed_();
+    for (auto *adapter : adapters_) adapter->on_control_routes_changed(cover);
+    if (links_changed) notify_handset_routes_changed_();
     return true;
 }
 
