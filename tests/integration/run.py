@@ -6,9 +6,11 @@ import hashlib
 import json
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -16,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+RELEASED_REVISION = "f474db93fa2361762faca08a3d2cfe69d8b43f6e"
 
 
 def emulator_binary():
@@ -43,6 +46,92 @@ def emulator_binary():
         target.write_bytes(content.read())
         target.chmod(0o755)
         return target
+
+
+def firmware_dir(fixtures, name):
+    return fixtures / ".esphome" / "build" / name / "build"
+
+
+def compile_firmware(run, project, fixtures, name, mode):
+    overrides = []
+    if name.endswith("-peer"):
+        values = {"test_mode": name, "node_name": "elero-peer", "hub_name": "Elero Peer"}
+        if mode == "mqtt":
+            values["command_prefix"] = "elero-peer"
+        overrides = [arg for key, value in values.items() for arg in ("-s", key, value)]
+    run(
+        [
+            "uv",
+            "run",
+            "--locked",
+            "--project",
+            str(project),
+            "esphome",
+            *overrides,
+            "compile",
+            str(fixtures / f"{mode}.yaml"),
+        ],
+        timeout=1800,
+    )
+
+
+def build_released_firmware(run, modes, images, scratch):
+    if run(["git", "cat-file", "-e", f"{RELEASED_REVISION}^{{commit}}"], check=False).returncode:
+        run(["git", "fetch", "--depth", "1", "origin", RELEASED_REVISION])
+    with tempfile.TemporaryDirectory(prefix="released-", dir=scratch) as directory:
+        project = Path(directory)
+        archive = project / "released.tar"
+        run(
+            [
+                "git",
+                "archive",
+                "--output",
+                str(archive),
+                RELEASED_REVISION,
+                "components",
+                "pyproject.toml",
+                "uv.lock",
+                "README.md",
+            ]
+        )
+        with tarfile.open(archive) as source:
+            source.extractall(project, filter="data")
+        archive.unlink()
+        fixtures = project / HERE.relative_to(ROOT)
+        fixtures.mkdir(parents=True)
+        for name in ("common", *modes):
+            shutil.copyfile(HERE / f"{name}.yaml", fixtures / f"{name}.yaml")
+        for mode in modes:
+            compile_firmware(run, project, fixtures, mode, mode)
+            target = images[f"{mode}-released"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (firmware_dir(fixtures, mode) / "firmware.factory.bin").replace(target)
+
+
+def prepare_firmware(run, modes, test_filter, skip_build, scratch):
+    builds = {mode: mode for mode in modes}
+    if not test_filter or test_filter in "legacy_replacement_two_gateways":
+        builds.update({f"{mode}-peer": mode for mode in modes})
+    upgrade = not test_filter or test_filter in "upgrade_in_place"
+    images = {name: firmware_dir(HERE, name) / "firmware.factory.bin" for name in builds}
+    if upgrade:
+        released = HERE / ".esphome" / "build" / "released" / RELEASED_REVISION
+        for mode in modes:
+            images[f"{mode}-released"] = released / f"{mode}.bin"
+            images[f"{mode}-upgrade"] = firmware_dir(HERE, mode) / "firmware.ota.bin"
+
+    if not skip_build:
+        for name, mode in builds.items():
+            compile_firmware(run, ROOT, HERE, name, mode)
+        if upgrade:
+            build_released_firmware(run, modes, images, scratch)
+
+    for image in images.values():
+        if not image.is_file():
+            raise FileNotFoundError(
+                f"Missing firmware image {image}. Run the requested scenarios without --skip-build."
+            )
+    return images, upgrade
 
 
 def main():
@@ -90,23 +179,9 @@ def main():
         run(["smolvm", "machine", "cp", str(source), f"{args.name}:{target}"])
 
     modes = ["mqtt", "native"] if args.mode == "all" else [args.mode]
-    builds = {mode: mode for mode in modes}
-    if not args.test or args.test in "legacy_replacement_two_gateways":
-        builds.update({mode + "-peer": mode for mode in modes})
     created = False
     try:
-        if not args.skip_build:
-            for name, mode in builds.items():
-                overrides = []
-                if name.endswith("-peer"):
-                    values = {"test_mode": name, "node_name": "elero-peer", "hub_name": "Elero Peer"}
-                    if mode == "mqtt":
-                        values["command_prefix"] = "elero-peer"
-                    overrides = [arg for key, value in values.items() for arg in ("-s", key, value)]
-                run(
-                    ["uv", "run", "--locked", "esphome", *overrides, "compile", str(HERE / f"{mode}.yaml")],
-                    timeout=1800,
-                )
+        images, upgrade = prepare_firmware(run, modes, args.test, args.skip_build, artifacts)
         sources = run(
             [
                 "git",
@@ -130,13 +205,10 @@ def main():
                 for name in sources
                 if (ROOT / name).is_file()
             },
-            "firmware_sha256": {
-                mode: hashlib.sha256(
-                    (HERE / ".esphome" / "build" / mode / "build" / "firmware.factory.bin").read_bytes()
-                ).hexdigest()
-                for mode in builds
-            },
+            "firmware_sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in images.items()},
         }
+        if upgrade:
+            manifest["released_revision"] = RELEASED_REVISION
         (artifacts / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         machines = json.loads(run(["smolvm", "machine", "ls", "--json"]).stdout)
         exists = any(machine["name"] == args.name for machine in machines)
@@ -182,9 +254,8 @@ def main():
             copy(HERE / filename, f"/workspace/tests/{filename}")
         copy(emulator_binary(), "/workspace/esp-emu")
         vm("chmod", "+x", "/workspace/esp-emu")
-        for mode in builds:
-            binary = HERE / ".esphome" / "build" / mode / "build" / "firmware.factory.bin"
-            copy(binary, f"/workspace/tests/{mode}.bin")
+        for name, binary in images.items():
+            copy(binary, f"/workspace/tests/{name}.bin")
         for image in ("ghcr.io/home-assistant/home-assistant:2026.11.0", "eclipse-mosquitto:2.0.22"):
             if vm("docker", "image", "inspect", "--format", "{{.Id}}", image, check=False).returncode:
                 vm("docker", "pull", image)

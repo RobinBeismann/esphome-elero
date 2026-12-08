@@ -18,9 +18,9 @@ uv run --locked python tests/integration/run.py --mode native --test backup_rest
 uv run --locked python tests/integration/run.py --mode mqtt --test broker_restart
 ```
 
-Use `--keep` to inspect a failed run. To run again in that disposable VM, pass `--reuse --name elero-e2e-NAME`. This resets the test services and evidence inside the VM. Use `--skip-build` only when testing an existing local firmware image. The manifest records the image hash and this option.
+Use `--keep` to inspect a failed run. To run again in that disposable VM, pass `--reuse --name elero-e2e-NAME`. This resets the test services and evidence inside the VM. Use `--skip-build` after a build that includes the modes and scenarios you want to run. The runner checks for the required images before it starts a VM. The manifest records each image hash and whether the runner used `--skip-build`.
 
-The GitHub Actions workflow runs the two modes in separate jobs on relevant pull requests. It also supports manual runs. Each job uploads the scenario results and build manifest. [Workflow](../../.github/workflows/ha-integration.yml)
+The GitHub Actions workflow runs the two modes in separate jobs on relevant pull requests. It also supports manual runs. Each job uploads the scenario results, build manifest, and an evidence archive with firmware, broker, and Home Assistant logs. [Workflow](../../.github/workflows/ha-integration.yml)
 
 ## What a result covers
 
@@ -35,7 +35,19 @@ A Home Assistant service call passes through the selected adapter, the registry,
 | Recovery | Restart Home Assistant, restart the MQTT broker, check receiver fault and recovery states, and check the next command after a failed radio transmit request. |
 | Input checks | Invalid messages, malformed receiver frames and invalid settings. |
 
-Each run writes to `.tmp/integration/<run-id>/`. Start with `scenarios.log` and `evidence/results.xml`. The manifest records the revision, source file hashes and firmware hashes. The proof log records service calls and Home Assistant events. The SPI log records the radio model's observations. Detailed VM logs stay local.
+Each run writes to `.tmp/integration/<run-id>/`. Start with `scenarios.log` and `evidence/results.xml`. The manifest records the revision, source file hashes and firmware hashes. The proof log records service calls and Home Assistant events. The SPI log records the radio model's observations. The evidence archive contains the per-scenario logs and proof files.
+
+## Upgrade an existing gateway
+
+The full suite includes the `upgrade_in_place` scenario. To run this scenario alone, use the same runner.
+
+```sh
+uv run --locked python tests/integration/run.py --test upgrade_in_place
+```
+
+The runner builds old firmware from revision `f474db93fa2361762faca08a3d2cfe69d8b43f6e`. It uses that revision's lockfile and the same integration YAML files as the candidate build. The scenario starts the emulated ESP32 with the released factory image. It then replaces the application with the candidate image on the same emulated flash and checks the saved routes and Home Assistant controls. [Released revision](https://github.com/manuschillerdev/esphome-elero/tree/f474db93fa2361762faca08a3d2cfe69d8b43f6e)
+
+For a repeated run with `--skip-build`, keep `tests/integration/.esphome/build/`. It holds the candidate images and the cached factory images for the released revision. The manifest includes the pinned revision and hashes of the images supplied to the VM.
 
 ## Restore an older backup on a second gateway
 

@@ -31,6 +31,8 @@ jobs:
         mode: [native, mqtt]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: jdx/mise-action@v3
         with:
           install_args: python uv
@@ -60,6 +62,9 @@ jobs:
             .tmp/integration/*/evidence/results.json
             .tmp/integration/*/evidence/results.xml
             .tmp/integration/*/evidence/*/gateway-checks.jsonl
+            .tmp/integration/*/evidence.tar.gz
+            .tmp/integration/*/scenarios.log
+            .tmp/integration/*/commands.log
             .tmp/integration/*/timing.json
             .tmp/integration/*/manifest.json
           if-no-files-found: warn
