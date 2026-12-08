@@ -369,9 +369,11 @@ function pairGatewayAction(m: PairGatewayActionPayload) {
     case 'cancel': learnState('cancelled'); return
     case 'confirm_up':
     case 'confirm_down': {
-      if (state !== 'pair_test' && state !== 'pair_wait_down' &&
-          (state !== 'pair_wait_up' || m.action !== 'confirm_up')) break
-      const next = state === 'pair_test' || m.action === 'confirm_down' ? 'pair_test' : 'pair_wait_down'
+      if (state !== 'pair_wait_direction' && state !== 'pair_wait_up' && state !== 'pair_wait_down' && state !== 'pair_test') break
+      const confirmingUp = m.action === 'confirm_up'
+      const direction = confirmingUp ? 'pair_wait_up' : 'pair_wait_down'
+      const next = state === 'pair_wait_direction' ? (confirmingUp ? 'pair_wait_down' : 'pair_wait_up')
+        : direction === state ? 'pair_test' : state
       pairTransition('pair_confirming', () => learnState(next))
       return
     }
@@ -495,7 +497,7 @@ function handle(ws: WebSocket, m: ClientMessage) {
       }
       learn = { state: 'idle', active: false, busy: false, src_address: GATEWAY_ADDRESS, channel: m.gateway_channel,
         receiver_address: blind.config.dst_address, pairing_session: ++pairingSession }
-      pairTransition('pair_p1', () => pairTransition('pair_p2', () => pairTransition('pair_p3', () => learnState('pair_wait_up'))))
+      pairTransition('pair_p1', () => pairTransition('pair_p2', () => pairTransition('pair_p3', () => learnState('pair_wait_direction'))))
       learnTimeout = setTimeout(() => learnState('timed_out'), 300000)
       break
     }

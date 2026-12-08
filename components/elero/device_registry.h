@@ -42,6 +42,9 @@ class DeviceRegistry {
     void set_nvs_enabled(bool en) { nvs_enabled_ = en; }
     [[nodiscard]] bool is_nvs_enabled() const { return nvs_enabled_; }
 
+    /// Device writes require a complete, unambiguous set of saved identities.
+    [[nodiscard]] bool can_save_devices() const { return nvs_enabled_ && slots_restored_ && invalid_device_slots_.none(); }
+
     /// Set/get hub operating mode (for web UI mode reporting).
     void set_hub_mode(HubMode m) { mode_ = m; }
     [[nodiscard]] HubMode hub_mode() const { return mode_; }
@@ -272,9 +275,8 @@ class DeviceRegistry {
     bool nvs_enabled_{false};
     HubMode mode_{HubMode::NATIVE};
 
-    std::bitset<MAX_DEVICES> unreadable_slots_;
+    std::bitset<MAX_DEVICES> invalid_device_slots_;
     bool slots_restored_{false};
-    ESPPreferenceObject legacy_prefs_[MAX_DEVICES]{};
     ESPPreferenceObject group_prefs_[MAX_GROUPS]{};
     bool prefs_initialized_{false};
 

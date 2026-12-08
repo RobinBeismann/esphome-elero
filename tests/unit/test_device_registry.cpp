@@ -627,6 +627,198 @@ TEST_F(DeviceRegistryTest, SaveAndRestartKeepLinksAndOneDefault) {
     EXPECT_TRUE(drain_commands(*routeless).empty());
 }
 
+TEST_F(DeviceRegistryTest, UnreadableLegacyAndNewRecordsBlockWritesUntilRepaired) {
+    const uint32_t first_key = esphome::fnv1_hash("elero_device");
+    const auto known = make_cover_config(0x100001, "Known");
+    const auto old = make_cover_config(0x100002, "Legacy");
+    auto newer = make_cover_config(0x100003, "New record");
+    const auto new_routes = legacy_control_routes(newer);
+    newer.src_address = 0;
+    newer.channel = 0;
+    ASSERT_TRUE(preferences_.make_preference<NvsDeviceConfig>(first_key).save(&known));
+    auto old_slot = preferences_.make_preference<NvsDeviceConfig>(first_key + 1);
+    const uint32_t short_record = old.dst_address;
+    ASSERT_TRUE(old_slot.save(&short_record));
+    ASSERT_EQ(DeviceRecordStore::save(2, newer, new_routes), ESP_OK);
+    const auto new_record = preferences_.blobs.at("2");
+    preferences_.blobs.at("2").pop_back();
+    const auto damaged_record = preferences_.blobs.at("2");
+
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    EXPECT_FALSE(registry_.can_save_devices());
+    auto *cover = registry_.find(known.dst_address, DeviceType::COVER);
+    ASSERT_NE(cover, nullptr);
+    EXPECT_EQ(registry_.count_active(), 1u);
+    EXPECT_TRUE(registry_.command_cover(*cover, pkt::command::STOP));
+    EXPECT_FALSE(drain_commands(*cover).empty());
+    auto edit = known;
+    edit.set_name("Rename");
+    EXPECT_EQ(registry_.upsert(edit), nullptr);
+    EXPECT_EQ(registry_.upsert(old), nullptr);
+    EXPECT_EQ(registry_.upsert(newer, new_routes), nullptr);
+    EXPECT_FALSE(registry_.add_control_link(*cover, ControlLink::from(0x123456, 0)));
+    EXPECT_FALSE(registry_.remove(known.dst_address, DeviceType::COVER));
+    EXPECT_EQ(preferences_.blobs.at("2"), damaged_record);
+
+    ASSERT_TRUE(old_slot.save(&old));
+    DeviceRegistry partly_repaired;
+    partly_repaired.set_nvs_enabled(true);
+    partly_repaired.restore_all();
+    EXPECT_FALSE(partly_repaired.can_save_devices());
+    EXPECT_EQ(partly_repaired.upsert(newer, new_routes), nullptr);
+
+    preferences_.blobs.at("2") = new_record;
+    DeviceRegistry repaired;
+    repaired.set_nvs_enabled(true);
+    repaired.restore_all();
+    EXPECT_TRUE(repaired.can_save_devices());
+    EXPECT_EQ(repaired.count_active(), 3u);
+    EXPECT_NE(repaired.upsert(edit), nullptr);
+}
+
+TEST_F(DeviceRegistryTest, ReupgradeQuarantinesBothCopiesOfADuplicateIdentity) {
+    const uint32_t first_key = esphome::fnv1_hash("elero_device");
+    const auto first = make_cover_config(0x100001, "First");
+    const auto second = make_cover_config(0x100002, "Second");
+    const auto other = make_cover_config(0x100003, "Other");
+    const auto replacement = make_cover_config(0x100004, "Replacement");
+    auto old_second = preferences_.make_preference<NvsDeviceConfig>(first_key + 1);
+    ASSERT_TRUE(preferences_.make_preference<NvsDeviceConfig>(first_key).save(&first));
+    ASSERT_TRUE(old_second.save(&second));
+    ASSERT_TRUE(preferences_.make_preference<NvsDeviceConfig>(first_key + 2).save(&other));
+
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    ASSERT_TRUE(registry_.remove(first.dst_address, DeviceType::COVER));
+    ASSERT_NE(registry_.upsert(replacement), nullptr);
+    const auto saved = preferences_.blobs;
+
+    // A downgrade sees the old first slot. It deletes the second device and
+    // saves a cover with the same address as the newer first-slot record.
+    auto downgraded = replacement;
+    downgraded.channel = 9;
+    ASSERT_TRUE(old_second.save(&downgraded));
+    DeviceRegistry reupgraded;
+    reupgraded.set_nvs_enabled(true);
+    reupgraded.restore_all();
+    EXPECT_FALSE(reupgraded.can_save_devices());
+    EXPECT_EQ(reupgraded.count_active(), 1u);
+    EXPECT_EQ(reupgraded.find(replacement.dst_address, DeviceType::COVER), nullptr);
+    EXPECT_FALSE(reupgraded.command_cover(replacement.dst_address, pkt::command::UP));
+    auto *valid = reupgraded.find(other.dst_address, DeviceType::COVER);
+    ASSERT_NE(valid, nullptr);
+    EXPECT_TRUE(reupgraded.command_cover(*valid, pkt::command::STOP));
+    EXPECT_FALSE(reupgraded.remove(replacement.dst_address, DeviceType::COVER));
+    EXPECT_EQ(reupgraded.upsert(replacement), nullptr);
+    EXPECT_EQ(reupgraded.upsert(other), nullptr);
+    EXPECT_EQ(preferences_.blobs, saved);
+    NvsDeviceConfig old_contents{};
+    ASSERT_TRUE(old_second.load(&old_contents));
+    EXPECT_EQ(old_contents.channel, 9);
+
+    NvsDeviceConfig tombstone{};
+    tombstone.version = 0;
+    ASSERT_TRUE(old_second.save(&tombstone));
+    DeviceRegistry repaired;
+    repaired.set_nvs_enabled(true);
+    repaired.restore_all();
+    EXPECT_TRUE(repaired.can_save_devices());
+    EXPECT_EQ(repaired.count_active(), 2u);
+    const auto *retained = repaired.find(replacement.dst_address, DeviceType::COVER);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(retained->default_control_link(), ControlLink::from(replacement.src_address, replacement.channel));
+}
+
+TEST_F(DeviceRegistryTest, TimedCoverMoveKeepsItsRouteUntilTheStopCompletes) {
+    mock_time_.advance(1000);
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    const auto config = make_cover_config(0x100008);
+    auto *dev = registry_.upsert(config);
+    ASSERT_NE(dev, nullptr);
+    const auto original = ControlLink::from(config.src_address, config.channel);
+    const auto alternate = ControlLink::from(0x123456, 0);
+    const auto other = ControlLink::from(0x123456, 1);
+    ASSERT_TRUE(registry_.add_control_link(*dev, alternate));
+    registry_.on_rf_packet(make_status_pkt(config.dst_address, pkt::state::BOTTOM), mock_time_.millis());
+    ASSERT_TRUE(registry_.set_cover_position(config.dst_address, 0.25f));
+
+    EXPECT_FALSE(registry_.select_control_link(*dev, alternate));
+    EXPECT_FALSE(registry_.forget_control_link(*dev, original));
+    EXPECT_FALSE(registry_.add_control_link(*dev, other, true));
+    ASSERT_TRUE(registry_.add_control_link(*dev, other));
+    EXPECT_FALSE(registry_.remove(config.dst_address, DeviceType::COVER));
+    ASSERT_EQ(dev->default_control_link(), original);
+
+    auto replacement = dev->control_routes;
+    ASSERT_TRUE(replacement.select(alternate));
+    EXPECT_EQ(registry_.upsert(config, replacement), nullptr);  // Same path as backup restore.
+    auto edit = config;
+    edit.src_address = alternate.transmitter();
+    edit.channel = alternate.channel();
+    EXPECT_EQ(registry_.upsert(edit), nullptr);
+    edit = config;
+    edit.set_enabled(false);
+    EXPECT_EQ(registry_.upsert(edit), nullptr);
+
+    for (int i = 0; i < 10; ++i) {
+        mock_time_.advance(pkt::button::INTER_PACKET_MS);
+        tick_registry();
+    }
+    ASSERT_TRUE(std::any_of(radio.commands.begin(), radio.commands.end(), [](const EleroCommand &command) {
+        return command.payload[4] == 0x20;
+    }));
+    mock_time_.advance(2500);
+    tick_registry();  // Target reached. The STOP is in flight on the original route.
+    EXPECT_EQ(std::get<CoverDevice>(dev->logic).target_position, cover_sm::NO_TARGET);
+    EXPECT_EQ(registry_.upsert(config, replacement), nullptr);
+    for (int i = 0; i < 12; ++i) {
+        mock_time_.advance(pkt::button::INTER_PACKET_MS);
+        tick_registry();
+    }
+
+    size_t stop_packets = 0;
+    for (const auto &command : radio.commands) {
+        if (command.payload[4] != 0x10) continue;
+        ++stop_packets;
+        EXPECT_EQ(command.src_addr, original.transmitter());
+        EXPECT_EQ(command.channel, original.channel());
+        EXPECT_EQ(command.dst_addr, config.dst_address);
+    }
+    EXPECT_EQ(stop_packets, pkt::button::PACKETS);
+    ASSERT_NE(registry_.upsert(config, replacement), nullptr);
+    EXPECT_EQ(dev->default_control_link(), alternate);
+}
+
+TEST_F(DeviceRegistryTest, HandsetStopCancelsQueuedMovementOnAnotherSavedLink) {
+    mock_time_.advance(1000);
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    const auto cfg = make_cover_config(0x100008);
+    auto *cover = registry_.upsert(cfg);
+    ASSERT_NE(cover, nullptr);
+    const auto alternate = ControlLink::from(0x123456, 2);
+    ASSERT_TRUE(registry_.add_control_link(*cover, alternate));
+    for (const auto transmitter : {cfg.src_address, alternate.transmitter()}) {
+        NvsDeviceConfig remote{};
+        remote.type = DeviceType::REMOTE;
+        remote.src_address = remote.dst_address = transmitter;
+        ASSERT_NE(registry_.upsert(remote), nullptr);
+    }
+
+    ASSERT_TRUE(registry_.command_handset(cfg.src_address, cfg.channel, "up"));
+    ASSERT_TRUE(registry_.command_handset(alternate.transmitter(), alternate.channel(), "stop"));
+    const auto sent = drain_commands(*cover);
+    ASSERT_EQ(sent.size(), pkt::button::PACKETS + pkt::limits::CHECK_PACKETS);
+    for (size_t i = 0; i < sent.size(); ++i) {
+        EXPECT_EQ(sent[i].src_addr, alternate.transmitter());
+        EXPECT_EQ(sent[i].channel, alternate.channel());
+        EXPECT_EQ(sent[i].dst_addr, cfg.dst_address);
+        EXPECT_EQ(sent[i].payload[4], i < pkt::button::PACKETS ? 0x10 : 0x00);
+    }
+}
+
 TEST_F(DeviceRegistryTest, InterruptedSaveKeepsPreviousCompleteRecord) {
     registry_.set_nvs_enabled(true);
     registry_.restore_all();

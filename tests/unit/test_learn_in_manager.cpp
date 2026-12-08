@@ -80,7 +80,7 @@ class LearnInManagerTest : public ::testing::Test {
     EXPECT_EQ(hub_.client, nullptr);
     mock_time_.advance(1);
     transmit_pairing_step("1d037810000101010203010203010203010405060401c3d62f3a498ec3b1");
-    EXPECT_EQ(manager_.state(), LearnInState::PAIR_WAIT_UP);
+    EXPECT_EQ(manager_.state(), LearnInState::PAIR_WAIT_DIRECTION);
   }
 
   MockTimeProvider mock_time_;
@@ -92,7 +92,7 @@ TEST_F(LearnInManagerTest, GatewayLinkSavesOnlyAfterSuccessfulMoveStopAndUserCon
   start_and_send_pairing_phases();
   const auto session = manager_.pairing_session();
   EXPECT_FALSE(manager_.confirm_down());
-  EXPECT_FALSE(manager_.confirm_gateway_direction(session, false));
+  EXPECT_FALSE(manager_.test_gateway_movement(session, 0x20));
   EXPECT_FALSE(manager_.confirm_gateway_direction(session + 1, true));
 
   ASSERT_TRUE(manager_.confirm_gateway_direction(session, true));
@@ -142,6 +142,33 @@ TEST_F(LearnInManagerTest, GatewayLinkSavesOnlyAfterSuccessfulMoveStopAndUserCon
   }));
   EXPECT_EQ(manager_.state(), LearnInState::COMPLETE);
   EXPECT_FALSE(manager_.save_gateway_pairing(session, unexpected_save));
+}
+
+TEST_F(LearnInManagerTest, GatewayAcceptsDownFirstAndRequiresSuccessfulUpBeforeTesting) {
+  start_and_send_pairing_phases();
+  const auto session = manager_.pairing_session();
+
+  ASSERT_TRUE(manager_.confirm_gateway_direction(session, false));
+  transmit_pairing_step();
+  EXPECT_EQ(hub_.last_cmd.payload[4], packet::command::DOWN);
+  EXPECT_EQ(manager_.state(), LearnInState::PAIR_WAIT_UP);
+  EXPECT_FALSE(manager_.test_gateway_movement(session, packet::command::UP));
+
+  ASSERT_TRUE(manager_.confirm_gateway_direction(session, false));
+  transmit_pairing_step();
+  EXPECT_EQ(manager_.state(), LearnInState::PAIR_WAIT_UP);
+  EXPECT_FALSE(manager_.test_gateway_movement(session, packet::command::UP));
+
+  ASSERT_TRUE(manager_.confirm_gateway_direction(session, true));
+  manager_.loop(&hub_);
+  EXPECT_EQ(hub_.last_cmd.payload[4], packet::command::UP);
+  hub_.complete(false);
+  EXPECT_EQ(manager_.state(), LearnInState::PAIR_CONFIRMING);
+  EXPECT_FALSE(manager_.test_gateway_movement(session, packet::command::UP));
+  mock_time_.advance(2 * packet::button::INTER_PACKET_MS);
+  transmit_pairing_step();
+  EXPECT_EQ(manager_.state(), LearnInState::PAIR_TEST);
+  EXPECT_TRUE(manager_.test_gateway_movement(session, packet::command::UP));
 }
 
 TEST_F(LearnInManagerTest, GatewayCancellationAndTimeoutRejectLateTransmitsAndSave) {

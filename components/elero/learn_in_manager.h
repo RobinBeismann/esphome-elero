@@ -55,6 +55,7 @@ enum class LearnInState : uint8_t {
   PAIR_P1,
   PAIR_P2,
   PAIR_P3,
+  PAIR_WAIT_DIRECTION,
   PAIR_WAIT_UP,
   PAIR_WAIT_DOWN,
   PAIR_CONFIRMING,
@@ -112,6 +113,7 @@ class LearnInManager : public TxClient {
     }
   }
 
+  std::optional<TxStartWindow> tx_start_window() const override { return session_window_; }
   void on_tx_complete(bool success) override;
 
   [[nodiscard]] LearnInState state() const;
@@ -143,8 +145,7 @@ class LearnInManager : public TxClient {
   EleroCommand command_{};
   std::variant<LearnInState, Sending> state_{LearnInState::IDLE};
   uint8_t packets_per_step_{packet::program::PACKETS};
-  uint32_t session_start_ms_{0};
-  uint32_t session_timeout_ms_{0};
+  TxStartWindow session_window_;
   uint32_t pairing_session_{0};
 };
 

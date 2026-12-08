@@ -59,10 +59,6 @@ void DeviceRegistry::cancel_pending_commands_(uint32_t transmitter, uint8_t chan
 // ═════════════════════════════════════════════════════════════════════════════
 
 void DeviceRegistry::init_preferences() {
-    for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        legacy_prefs_[i] = global_preferences->make_preference<NvsDeviceConfig>(
-            fnv1_hash("elero_device") + i);
-    }
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
         group_prefs_[i] = global_preferences->make_preference<NvsGroupConfig>(
             fnv1_hash(nvs_pref_key::GROUP) + i);
@@ -115,32 +111,59 @@ void DeviceRegistry::restore_all() {
         init_preferences();
     }
 
-    size_t restored = 0;
+    const uint32_t legacy_first_key = fnv1_hash("elero_device");
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         DeviceRecord record;
-        const auto result = DeviceRecordStore::load(i, record);
+        auto result = DeviceRecordStore::load(i, record);
+        const bool legacy = result == ESP_ERR_NVS_NOT_FOUND;
+        const uint32_t legacy_key = legacy_first_key + static_cast<uint32_t>(i);
         auto &cfg = record.config;
-        if (result == ESP_ERR_NVS_NOT_FOUND) {
-            if (!legacy_prefs_[i].load(&cfg) || !DeviceRecordStore::valid_config(cfg)) continue;
-            record.routes = legacy_control_routes(cfg);
-            if (cfg.is_cover()) {
-                cfg.src_address = 0;
-                cfg.channel = 0;
+        if (legacy) result = DeviceRecordStore::load_legacy(legacy_key, cfg);
+        if (result == ESP_ERR_NVS_NOT_FOUND) continue;
+        if (result != ESP_OK) {
+            invalid_device_slots_.set(i);
+            if (legacy) {
+                ESP_LOGE(TAG, "Cannot read legacy device slot %zu (esphome/%" PRIu32 ", error %d)",
+                         i, legacy_key, result);
+            } else {
+                ESP_LOGE(TAG, "Cannot read device slot %zu (elero_devices/%zu, error %d)", i, i, result);
             }
-        } else if (result != ESP_OK) {
-            unreadable_slots_.set(i);
-            ESP_LOGE(TAG, "Cannot read device slot %zu (%d)", i, result);
             continue;
-        } else if (cfg.version == 0) {
-            continue;
+        }
+        if (cfg.version == 0) continue;
+        if (legacy && cfg.is_cover()) {
+            record.routes = legacy_control_routes(cfg);
+            cfg.src_address = 0;
+            cfg.channel = 0;
         }
         cfg.updated_at = std::max<uint32_t>(1, cfg.updated_at);
         init_device(slots_[i], cfg, std::move(record.routes));
-        ++restored;
-        ESP_LOGI(TAG, "Restored %s '%s' at 0x%06" PRIx32 " (slot %zu)",
-                 device_type_str(cfg.type), cfg.name, cfg.dst_address, i);
+    }
+
+    // Scan all readable records before hiding conflicts. A later copy can
+    // have the same identity as more than one earlier slot.
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        const auto &left = slots_[i];
+        if (!left.active) continue;
+        for (size_t j = i + 1; j < MAX_DEVICES; ++j) {
+            const auto &right = slots_[j];
+            if (right.active && left.config.type == right.config.type &&
+                left.config.dst_address == right.config.dst_address) {
+                invalid_device_slots_.set(i);
+                invalid_device_slots_.set(j);
+                ESP_LOGE(TAG, "Duplicate %s 0x%06" PRIx32 " in device slots %zu and %zu",
+                         device_type_str(left.config.type), left.config.dst_address, i, j);
+            }
+        }
+    }
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        if (invalid_device_slots_.test(i) && slots_[i].active) deactivate_device(slots_[i]);
     }
     slots_restored_ = true;
+    if (invalid_device_slots_.any()) {
+        ESP_LOGE(TAG, "Device storage is read-only. Repair the listed records and restart, "
+                     "or restore a backup on a gateway with empty storage");
+    }
 
     size_t restored_groups = 0;
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
@@ -179,7 +202,7 @@ void DeviceRegistry::restore_all() {
     }
 
     ESP_LOGI(TAG, "Restored %zu devices and %zu groups from NVS (%zu covers, %zu lights, %zu remotes)",
-             restored, restored_groups,
+             count_active(), restored_groups,
              count_active(DeviceType::COVER),
              count_active(DeviceType::LIGHT),
              count_active(DeviceType::REMOTE));
@@ -200,9 +223,19 @@ void DeviceRegistry::setup_adapters() {
 // CRUD
 // ═════════════════════════════════════════════════════════════════════════════
 
+static bool reject_edit_during_cover_stop(const Device &dev) {
+    const auto *cover = std::get_if<CoverDevice>(&dev.logic);
+    if (cover == nullptr || (cover->target_position == cover_sm::NO_TARGET && !dev.sender.has_pending_stop())) {
+        return false;
+    }
+
+    ESP_LOGW(TAG, "0x%06" PRIx32 ": Wait until the cover stops before changing its route or movement settings",
+             dev.config.dst_address);
+    return true;
+}
+
 Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<ControlRoutes> routes) {
-    if (!DeviceRecordStore::valid_config(config) || config.dst_address > 0xffffff ||
-        config.src_address > 0xffffff || (routes && !config.is_cover())) return nullptr;
+    if (!DeviceRecordStore::valid_config(config) || (routes && !config.is_cover())) return nullptr;
 
     Device *existing = find(config.dst_address, config.type);
     Device *slot = existing ? existing : find_free_slot_();
@@ -225,23 +258,27 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<Cont
         stored.src_address = 0;
         stored.channel = 0;
     }
-    if (!save_device_(slot_index(*slot), stored, *routes)) return nullptr;
-
+    bool cancel_queued_work = false;
     if (existing) {
         auto route = routes->selected();
         const auto light_link = ControlLink::from(config.src_address, config.channel);
         if (config.is_light() && light_link.valid()) route = light_link;
-        // Edits can replace the RF configuration or disable the device. Cancel
-        // queued work using the old identity, including groups owned by peers.
-        if (existing->default_control_link() != route ||
+        cancel_queued_work = existing->default_control_link() != route ||
             existing->config.is_step_mode() != config.is_step_mode() ||
-            (existing->config.is_enabled() && !config.is_enabled())) {
-            cancel_pending_commands_(*existing);
-        }
+            (existing->config.is_enabled() && !config.is_enabled());
+        const bool changes_stop = cancel_queued_work ||
+            existing->config.configured_command(packet::command::STOP) != config.configured_command(packet::command::STOP) ||
+            existing->config.open_duration_ms != config.open_duration_ms ||
+            existing->config.close_duration_ms != config.close_duration_ms;
+        if (changes_stop && reject_edit_during_cover_stop(*existing)) return nullptr;
+    }
+    if (!save_device_(slot_index(*slot), stored, *routes)) return nullptr;
+
+    if (existing) {
+        // Cancel queued work using the old settings, including work queued
+        // by another device on a shared channel.
+        if (cancel_queued_work) cancel_pending_commands_(*existing);
         update_device_config(*existing, stored, std::move(*routes));
-        if (existing->is_cover() && !existing->default_control_link()) {
-            std::get<CoverDevice>(existing->logic).target_position = cover_sm::NO_TARGET;
-        }
         notify_config_changed_(*existing);
         // A capability change can add state topics without changing the motor's state.
         if (existing->rf.last_seen_ms != 0) notify_state_changed_(*existing, millis(), true);
@@ -286,11 +323,11 @@ bool DeviceRegistry::forget_control_link(Device &cover, ControlLink link) {
 }
 
 bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
+    if (cover.default_control_link() != routes.selected() && reject_edit_during_cover_stop(cover)) return false;
     auto config = cover.config;
     const bool links_changed = !std::ranges::equal(cover.control_routes.links(), routes.links());
     if (!save_device_(slot_index(cover), config, routes)) return false;
     update_device_config(cover, config, std::move(routes));
-    if (!cover.default_control_link()) std::get<CoverDevice>(cover.logic).target_position = cover_sm::NO_TARGET;
     for (auto *adapter : adapters_) adapter->on_control_routes_changed(cover);
     if (links_changed) notify_handset_routes_changed_();
     return true;
@@ -298,7 +335,7 @@ bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
 
 bool DeviceRegistry::remove(uint32_t address, DeviceType type) {
     Device *dev = find(address, type);
-    if (!dev) return false;
+    if (!dev || reject_edit_during_cover_stop(*dev)) return false;
 
     NvsDeviceConfig empty{};
     empty.version = 0;
@@ -761,7 +798,7 @@ bool DeviceRegistry::command_handset(uint32_t transmitter, std::optional<uint8_t
     const bool stop = action->command == packet::command::STOP;
     if (stop || action_id == action::OFF) {
         for (size_t i = 0; i < plan.count; ++i) {
-            cancel_pending_commands_(transmitter, *channel, plan.targets[i].device->config.dst_address);
+            cancel_pending_commands_(*plan.targets[i].device);
         }
     }
     const uint32_t now = millis();
@@ -1124,6 +1161,7 @@ void DeviceRegistry::loop_cover_(Device &dev, CoverDevice &cover, uint32_t now) 
     // 2. Poll if due — single packet suffices (blind is mains-powered, always
     //    listening). If missed, retry via normal poll interval.
     bool moving = cover_sm::is_moving(cover.state);
+    if (!moving && !dev.sender.has_pending_commands()) cover.target_position = cover_sm::NO_TARGET;
     if (cover.poll.should_poll(now, moving)) {
         if (enqueue_check_(dev, "loop_cover(poll)")) {
             cover.poll.on_poll_queued(now);
@@ -1151,15 +1189,12 @@ void DeviceRegistry::loop_cover_(Device &dev, CoverDevice &cover, uint32_t now) 
         // Don't send stop for fully open/closed — the blind handles those endpoints
         if (at_target && cover.target_position > cover_sm::POSITION_CLOSED && cover.target_position < cover_sm::POSITION_OPEN) {
             cancel_pending_commands_(dev);
-            (void) enqueue_or_warn_(dev, packet::command::STOP,
-                                    packet::button::PACKETS,
-                                    packet::msg_type::COMMAND,
-                                    "loop_cover(target_stop)");
-            (void) enqueue_check_(dev, "loop_cover(target_stop)");
-            cover.last_motion_command_us = esp_timer_get_time();
-            cover.state = cover_sm::on_command(cover.state, packet::command::STOP, now, ctx);
-            state_type_changed = true;
-            cover.target_position = cover_sm::NO_TARGET;  // Clear target
+            if (enqueue_or_warn_(dev, packet::command::STOP, packet::button::PACKETS,
+                                 packet::msg_type::COMMAND, "loop_cover(target_stop)")) {
+                (void) enqueue_check_(dev, "loop_cover(target_stop)");
+                apply_cover_stop(dev, now);
+                state_type_changed = true;
+            }
         }
     }
 
@@ -1244,7 +1279,7 @@ size_t DeviceRegistry::count_groups() const {
 
 bool DeviceRegistry::save_device_(size_t index, NvsDeviceConfig &config, const ControlRoutes &routes) {
     if (!nvs_enabled_) return true;
-    if (!slots_restored_ || unreadable_slots_.test(index)) return false;
+    if (!can_save_devices()) return false;
     config.updated_at = std::max<uint32_t>(1, millis());
     const auto result = DeviceRecordStore::save(index, config, routes);
     if (result == ESP_OK) return true;
@@ -1265,7 +1300,7 @@ void DeviceRegistry::persist_group_(const NvsGroupConfig &group, size_t slot_idx
 
 Device *DeviceRegistry::find_free_slot_() {
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        if (!slots_[i].active && !unreadable_slots_.test(i)) return &slots_[i];
+        if (!slots_[i].active && !invalid_device_slots_.test(i)) return &slots_[i];
     }
     return nullptr;
 }

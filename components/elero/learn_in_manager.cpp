@@ -35,6 +35,8 @@ const char *learn_in_state_str(LearnInState state) {
       return "pair_p2";
     case LearnInState::PAIR_P3:
       return "pair_p3";
+    case LearnInState::PAIR_WAIT_DIRECTION:
+      return "pair_wait_direction";
     case LearnInState::PAIR_WAIT_UP:
       return "pair_wait_up";
     case LearnInState::PAIR_WAIT_DOWN:
@@ -64,6 +66,7 @@ bool LearnInManager::is_active() const {
   switch (state()) {
     case LearnInState::WAIT_UP:
     case LearnInState::WAIT_DOWN:
+    case LearnInState::PAIR_WAIT_DIRECTION:
     case LearnInState::PAIR_WAIT_UP:
     case LearnInState::PAIR_WAIT_DOWN:
     case LearnInState::PAIR_TEST:
@@ -99,8 +102,7 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
   command_.channel = request.channel;
   packets_per_step_ = request.packets;
   command_.payload[1] = packet::button::SINGLE_PAYLOAD_2;
-  session_start_ms_ = get_time_provider().millis();
-  session_timeout_ms_ = request.session_timeout_ms;
+  session_window_ = {get_time_provider().millis(), request.session_timeout_ms};
   begin_step_(packet::command::PROGRAM, LearnInState::PROGRAMMING, LearnInState::WAIT_UP);
   return true;
 }
@@ -157,8 +159,7 @@ bool LearnInManager::start_gateway_pairing(uint32_t receiver, uint32_t gateway_a
   command_.src_addr = gateway_address;
   command_.channel = channel;
   packets_per_step_ = packet::program::PACKETS;
-  session_start_ms_ = get_time_provider().millis();
-  session_timeout_ms_ = ELERO_GATEWAY_PAIRING_TIMEOUT_MS;
+  session_window_ = {get_time_provider().millis(), ELERO_GATEWAY_PAIRING_TIMEOUT_MS};
   begin_pairing_phase_(LearnInState::PAIR_P1);
   return true;
 }
@@ -191,7 +192,7 @@ void LearnInManager::begin_pairing_phase_(LearnInState phase) {
       command_.payload[1] = 0x01;
       command_.program_layout = ProgramLayout::TRAINING_MARKER;
       delay_ms = program::PHASE_THREE_DELAY_MS;
-      next = PAIR_WAIT_UP;
+      next = PAIR_WAIT_DIRECTION;
       break;
     default:
       return;
@@ -203,14 +204,28 @@ bool LearnInManager::confirm_gateway_direction(uint32_t session, bool up) {
   using enum LearnInState;
   if (!gateway_session_active_(session)) return false;
   const LearnInState phase = state();
-  if (!(phase == PAIR_WAIT_DOWN || phase == PAIR_TEST || (phase == PAIR_WAIT_UP && up))) return false;
+  const auto sending = up ? PAIR_WAIT_UP : PAIR_WAIT_DOWN;
+  LearnInState next;
+  switch (phase) {
+    case PAIR_WAIT_DIRECTION:
+      next = up ? PAIR_WAIT_DOWN : PAIR_WAIT_UP;
+      break;
+    case PAIR_WAIT_UP:
+    case PAIR_WAIT_DOWN:
+      next = sending == phase ? PAIR_TEST : phase;
+      break;
+    case PAIR_TEST:
+      next = PAIR_TEST;
+      break;
+    default:
+      return false;
+  }
 
   command_.type = packet::program::TRAINING_TYPE;
   command_.payload[0] = 0;
   command_.payload[1] = 1;
   command_.payload[4] = up ? packet::command::UP : packet::command::DOWN;
   command_.program_layout = ProgramLayout::STANDARD;
-  const auto next = phase != PAIR_TEST && up ? PAIR_WAIT_DOWN : PAIR_TEST;
   state_ = Sending{PAIR_CONFIRMING, next, get_time_provider().millis()};
   return true;
 }
@@ -253,7 +268,7 @@ bool LearnInManager::gateway_session_active_(uint32_t session) {
 }
 
 bool LearnInManager::expire_(uint32_t now) {
-  if (now - session_start_ms_ < session_timeout_ms_) return false;
+  if (!session_window_.expired(now)) return false;
   finish_(LearnInState::TIMED_OUT);
   ESP_LOGW(TAG, "Learn-in session timed out");
   return true;

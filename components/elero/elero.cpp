@@ -42,7 +42,7 @@ const char *Elero::start_gateway_pairing(uint32_t receiver, uint32_t handheld,
   const uint32_t gateway = gateway_address();
   if (gateway == 0) return "The gateway address is not available.";
   if (gateway == handheld) return "Select the link for the physical handheld.";
-  if (registry_ == nullptr || !registry_->is_nvs_enabled()) {
+  if (registry_ == nullptr || !registry_->can_save_devices()) {
     return "Device storage is not available.";
   }
   const auto *cover = registry_->find(receiver, DeviceType::COVER);
@@ -387,12 +387,8 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
            cmd.dst_addr, cmd.src_addr, cmd.payload[4], cmd.type, cmd.counter);
 
   // Post to RF task queue (non-blocking, no SPI)
-  RfTaskRequest req{};
-  req.type = RfTaskRequest::Type::TX;
-  req.cmd = cmd;
-  req.client = client;
-  req.attempt = client != nullptr ? client->begin_tx_attempt() : 0;
-  return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
+  const auto request = RfTaskRequest::transmit(client, cmd);
+  return xQueueSend(this->tx_queue_handle_, &request, 0) == pdPASS;
 #else
   return false;
 #endif
