@@ -1,3 +1,5 @@
+from typing import cast
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_DEVICES, CONF_ESPHOME
@@ -79,7 +81,7 @@ async def to_code(config):
             for define in tuple(CORE.defines):
                 if define.name == "ESPHOME_DEVICE_COUNT":
                     CORE.defines.remove(define)
-            yaml_devices = CORE.config[CONF_ESPHOME][CONF_DEVICES]
+            yaml_devices = cast(dict[str, dict[str, list]], CORE.config)[CONF_ESPHOME][CONF_DEVICES]
             cg.add_define("ESPHOME_DEVICE_COUNT", len(yaml_devices) + MAX_DEVICES)
 
             button_capacity = HANDSET_ACTION_BUTTON_COUNT
