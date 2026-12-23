@@ -1,6 +1,9 @@
 # ESPHome compatibility
 
-This branch requires ESPHome **2026.10.2 or newer**. Local development and CI
+This branch requires ESPHome **2026.12.0 or newer**. ESPHome 2026.12 generates the
+entity lists at build time, so `elero_nvs` reserves hidden entity slots and binds saved
+devices to them at boot. Size the pool with `max_covers` (24), `max_lights` (8),
+`max_remotes` (8) and `max_groups` (8). Local development and CI
 use ESPHome **2026.10.2** and the pinned Python and tools from `pyproject.toml`,
 `uv.lock`, and `.mise.toml`. Upgrade the ESPHome installation that builds your
 firmware before updating the external component.

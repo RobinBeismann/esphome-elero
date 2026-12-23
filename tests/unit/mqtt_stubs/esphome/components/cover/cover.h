@@ -2,6 +2,7 @@
 #pragma once
 
 #include <optional>
+#include "esphome/core/entity_base.h"
 
 namespace esphome::cover {
 
@@ -31,7 +32,7 @@ struct CoverCall {
   const auto &get_toggle() const { return toggle; }
 };
 
-class Cover {
+class Cover : public EntityBase {
  public:
   virtual ~Cover() = default;
   virtual CoverTraits get_traits() { return {}; }

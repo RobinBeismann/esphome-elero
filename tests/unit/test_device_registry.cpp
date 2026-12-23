@@ -99,6 +99,7 @@ constexpr float DATA = 0.0f;
 #include "elero_mqtt/mqtt_adapter.h"
 #define ELERO_COVER_ACTION_BUTTON_COUNT 4  // Supplied by elero_nvs codegen on ESP32.
 #include "elero_nvs/nvs_adapter.h"
+#include "esphome/core/application.h"
 
 // Stub Elero methods (device_registry.cpp includes elero.h)
 namespace esphome {
@@ -365,8 +366,8 @@ TEST_F(DeviceRegistryTest, NativeBootMigratesLightSettingsOnlyWhenTheAddressHasN
     registry_.add_adapter(&native);
     registry_.setup_adapters();
     restore_saved_devices({west, east});
-    native.set_light_slot(registry_.slot_index(*registry_.find(west.dst_address)), &west_slot);
-    native.set_light_slot(registry_.slot_index(*registry_.find(east.dst_address)), &east_slot);
+    native.add_light_slot(&west_slot);
+    native.add_light_slot(&east_slot);
     native.setup();
 
     LightStateRTCState restored{};
@@ -376,8 +377,64 @@ TEST_F(DeviceRegistryTest, NativeBootMigratesLightSettingsOnlyWhenTheAddressHasN
     EXPECT_FLOAT_EQ(restored.brightness, 0.5f);
 }
 
-TEST_F(DeviceRegistryTest, NativeBootRegistersRestoredCoversAndRoutesStop) {
+struct NativeSlots {
+    NvsCoverSlot covers[3];
+    NvsButtonSlot buttons[3][4];
+    void add_to(NvsAdapter &native, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            auto &b = buttons[i];
+            native.add_cover_slot(&covers[i], &b[0], &b[1], &b[2], &b[3]);
+        }
+    }
+};
+
+TEST_F(DeviceRegistryTest, NativeSlotsStayHiddenUntilBound) {
+    NativeSlots slots;
     NvsAdapter native;
+    slots.add_to(native, 3);
+    NvsGroupCover group_cover;
+    NvsLightState group_light, light;
+    native.add_group_slot(&group_cover, &group_light);
+    native.add_light_slot(&light);
+    registry_.add_adapter(&native);
+    registry_.setup_adapters();
+    restore_saved_devices({make_cover_config(0x120001, "East")});
+    native.setup();
+
+    EXPECT_FALSE(slots.covers[0].is_internal());
+    EXPECT_STREQ(slots.covers[0].test_name(), "East");
+    EXPECT_EQ(slots.covers[0].get_entity_key(), esphome::fnv1_hash("elero_cover_" + hex_str(0x120001)));
+    EXPECT_FALSE(slots.buttons[0][3].is_internal());
+    EXPECT_STREQ(slots.buttons[0][0].test_name(), "East Short press up");
+    EXPECT_TRUE(slots.covers[1].is_internal());
+    EXPECT_TRUE(slots.buttons[1][0].is_internal());
+    EXPECT_TRUE(light.is_internal());
+    EXPECT_TRUE(group_cover.is_internal());
+    EXPECT_TRUE(group_light.is_internal());
+    // Unbound slots must tolerate access.
+    slots.buttons[1][0].press();
+    (void) slots.covers[1].get_traits();
+    (void) group_cover.get_traits();
+    group_cover.NvsEntitySlot<esphome::cover::Cover>::control({});
+}
+
+TEST_F(DeviceRegistryTest, NativeBootSkipsDevicesBeyondTheSlotPool) {
+    NativeSlots slots;
+    NvsAdapter native;
+    slots.add_to(native, 1);
+    registry_.add_adapter(&native);
+    registry_.setup_adapters();
+    restore_saved_devices({make_cover_config(0x120001, "East"), make_cover_config(0x120002, "West")});
+    native.setup();
+    EXPECT_FALSE(slots.covers[0].is_internal());
+    // State changes of the unexposed device must not crash.
+    native.on_state_changed(*registry_.find(0x120002), state_change::ALL);
+}
+
+TEST_F(DeviceRegistryTest, NativeBootExposesRestoredCoversAndRoutesStop) {
+    NativeSlots slots;
+    NvsAdapter native;
+    slots.add_to(native, 3);
     registry_.add_adapter(&native);
     registry_.setup_adapters();
     auto east = make_cover_config(0x120001, "East");
@@ -385,15 +442,14 @@ TEST_F(DeviceRegistryTest, NativeBootRegistersRestoredCoversAndRoutesStop) {
     restore_saved_devices({east, west});
     native.setup();
 
-    const auto &covers = esphome::App.covers;
-    ASSERT_EQ(covers.size(), 2u);
-    const auto selected = std::find_if(covers.begin(), covers.end(),
-        [](const auto &cover) { return cover.name == "West"; });
-    ASSERT_NE(selected, covers.end());
+    const auto is_west = [](const NvsCoverSlot &cover) { return std::string(cover.test_name()) == "West"; };
+    auto *selected = std::find_if(std::begin(slots.covers), std::end(slots.covers), is_west);
+    ASSERT_NE(selected, std::end(slots.covers));
+    EXPECT_FALSE(selected->is_internal());
+    EXPECT_TRUE(slots.covers[2].is_internal());
     esphome::cover::CoverCall stop;
     stop.stop = true;
-    auto *entity = esphome::App.get_cover_by_key(selected->key);
-    ASSERT_NE(entity, nullptr);
+    esphome::cover::Cover *entity = selected;
     entity->control(stop);
 
     for (int tick = 0; tick < 100; ++tick) {

@@ -2,14 +2,15 @@
 /// @brief Creates ESPHome cover/light entities from NVS-restored devices at boot.
 ///
 /// In native_nvs mode (API + NVS), devices are managed via the web UI and
-/// persisted in NVS. This adapter creates cover shells and binds pre-registered
-/// light-state slots during setup(), before the API server enumerates entities.
+/// persisted in NVS. Code generation creates a fixed pool of hidden entity slots
+/// (see entity_slot.h). This adapter binds the restored devices to them during
+/// setup(), before the API server enumerates entities.
 
 #pragma once
 
-#include "esphome/core/application.h"
 #include "esphome/core/component.h"
 #include "../elero/device_registry.h"
+#include "entity_slot.h"
 #include "nvs_group_light.h"
 #include "light_preference.h"
 #ifdef ELERO_RSSI_CLASS
@@ -24,6 +25,7 @@
 #include "esphome/components/light/light_state.h"
 #include <array>
 #include <string>
+#include <vector>
 
 namespace esphome {
 namespace elero {
@@ -32,10 +34,10 @@ static_assert(ELERO_COVER_ACTIONS.size() == ELERO_COVER_ACTION_BUTTON_COUNT,
               "Native button capacity must match the shared cover actions");
 
 // Registered by Python codegen so LightState's loop enable/disable and scheduler
-// participate in the normal ESPHome lifecycle. Only NVS-bound slots are entities.
-class NvsLightState final : public light::LightState {
+// participate in the normal ESPHome lifecycle. Only NVS-bound slots are exposed.
+class NvsLightState final : public NvsEntitySlot<light::LightState> {
  public:
-  NvsLightState() : light::LightState(nullptr) {}
+  NvsLightState() : NvsEntitySlot<light::LightState>(static_cast<light::LightOutput *>(nullptr)) {}
   float get_setup_priority() const override { return setup_priority::DATA - 3.0f; }
   template<typename Output> void bind(Output *output) {
     this->output_ = output;
@@ -58,14 +60,20 @@ class NvsLightState final : public light::LightState {
   Component *output_component_{nullptr};
 };
 
-class NvsGroupCover final : public cover::Cover {
+class NvsCoverSlot final : public NvsEntitySlot<EspCoverShell> {};
+class NvsButtonSlot final : public NvsEntitySlot<EspCoverActionButton> {};
+
+class NvsGroupCover final : public NvsEntitySlot<cover::Cover> {
  public:
-  NvsGroupCover(DeviceRegistry &registry, const char *id) : registry_(registry), id_(id) {}
+  void bind(DeviceRegistry &registry, const char *id) {
+    registry_ = &registry;
+    id_ = id;
+  }
   const std::string &id() const { return id_; }
   cover::CoverTraits get_traits() override {
     cover::CoverTraits traits;
-    const auto *group = registry_.find_group(id_.c_str());
-    traits.set_supports_position(group != nullptr && registry_.group_snapshot(*group, millis()).supports_position);
+    const auto *group = registry_ != nullptr ? registry_->find_group(id_.c_str()) : nullptr;
+    traits.set_supports_position(group != nullptr && registry_->group_snapshot(*group, millis()).supports_position);
     traits.set_supports_stop(true);
     traits.set_is_assumed_state(true);
     return traits;
@@ -80,8 +88,8 @@ class NvsGroupCover final : public cover::Cover {
 
  protected:
   void control(const cover::CoverCall &call) override {
-    const auto *group = registry_.find_group(id_.c_str());
-    if (group == nullptr || registry_.group_snapshot(*group, millis()).type != DeviceType::COVER) return;
+    const auto *group = registry_ != nullptr ? registry_->find_group(id_.c_str()) : nullptr;
+    if (group == nullptr || registry_->group_snapshot(*group, millis()).type != DeviceType::COVER) return;
     if (call.get_stop()) {
       send_command_(packet::command::STOP);
     } else if (call.get_position().has_value()) {
@@ -89,7 +97,7 @@ class NvsGroupCover final : public cover::Cover {
       if (target <= 0.0f || target >= 1.0f) {
         send_command_(target >= 1.0f ? packet::command::UP : packet::command::DOWN);
       } else {
-        registry_.set_group_position(id_.c_str(), target);
+        registry_->set_group_position(id_.c_str(), target);
       }
     }
   }
@@ -97,11 +105,11 @@ class NvsGroupCover final : public cover::Cover {
  private:
   void send_command_(uint8_t command) {
     std::string error;
-    if (!registry_.command_saved_group(id_.c_str(), command, &error)) {
+    if (!registry_->command_saved_group(id_.c_str(), command, &error)) {
       ESP_LOGW("nvs_adapter", "Group '%s' command rejected: %s", id_.c_str(), error.c_str());
     }
   }
-  DeviceRegistry &registry_;
+  DeviceRegistry *registry_{nullptr};
   std::string id_;
 };
 
@@ -114,8 +122,18 @@ class NvsAdapter : public Component, public OutputAdapter {
   }
 
   void set_registry(DeviceRegistry *r) { registry_ = r; }
-  // Codegen supplies every registry slot before App.setup().
-  void set_light_slot(size_t index, NvsLightState *state) { light_states_[index] = state; }
+  // Codegen supplies the entity slots before App.setup().
+  void add_cover_slot(NvsCoverSlot *cover, NvsButtonSlot *step_up, NvsButtonSlot *step_down, NvsButtonSlot *full_up,
+                      NvsButtonSlot *full_down) {
+    cover_slots_.push_back({cover, {step_up, step_down, full_up, full_down}});
+  }
+  void add_light_slot(NvsLightState *state) { light_slots_.push_back(state); }
+  void add_group_slot(NvsGroupCover *cover, NvsLightState *light) { group_slots_.push_back({cover, light}); }
+#ifdef ELERO_RSSI_CLASS
+  void add_diagnostic_slot(NvsSensorSlot *rssi, NvsTextSensorSlot *state, NvsBinarySensorSlot *problem) {
+    diagnostic_slots_.push_back({rssi, state, problem});
+  }
+#endif
 
   void setup(DeviceRegistry &registry) override { registry_ = &registry; }
   void loop() override {}
@@ -144,42 +162,63 @@ class NvsAdapter : public Component, public OutputAdapter {
   void setup() override {
     if (!registry_) return;
 
-    size_t covers = 0, lights = 0;
+    size_t covers = 0, lights = 0, skipped = 0;
+#ifdef ELERO_RSSI_CLASS
+    size_t diagnostics = 0;
+#endif
     for (size_t i = 0; i < DeviceRegistry::max_devices(); ++i) {
       auto *dev = registry_->slot(i);
       if (!dev || !dev->active) continue;
       if (!dev->config.is_enabled()) continue;
 
       names_[i] = display_name_(dev->config.name, device_id_(dev->config), dev, nullptr);
+      if ((dev->is_cover() && covers >= cover_slots_.size()) || (dev->is_light() && lights >= light_slots_.size())) {
+        ESP_LOGE("nvs_adapter", "No free entity slot for '%s': raise %s under elero_nvs", names_[i].c_str(),
+                 dev->is_cover() ? "max_covers" : "max_lights");
+        ++skipped;
+        continue;
+      }
 #ifdef ELERO_RSSI_CLASS
-      diagnostics_[i] = new NativeDiagnostics(*dev, names_[i], device_id_(dev->config));
+      if (diagnostics < diagnostic_slots_.size()) {
+        diagnostics_[i] =
+            new NativeDiagnostics(diagnostic_slots_[diagnostics++], *dev, names_[i], device_id_(dev->config));
+      } else {
+        ESP_LOGW("nvs_adapter", "No free diagnostic slot for '%s': raise max_remotes under elero_nvs",
+                 names_[i].c_str());
+      }
 #endif
       if (dev->is_cover()) {
-        create_cover_(dev, i);
+        create_cover_(dev, i, cover_slots_[covers]);
         ++covers;
       } else if (dev->is_light()) {
-        create_light_(dev, i);
+        create_light_(dev, i, light_slots_[lights]);
         ++lights;
       }
     }
+    if (skipped != 0) ESP_LOGE("nvs_adapter", "%zu device(s) not exposed to Home Assistant", skipped);
 
     ESP_LOGI("nvs_adapter", "Created %zu cover(s) and %zu light(s) from NVS", covers, lights);
     size_t group_index = 0;
     registry_->for_each_group([&](const NvsGroupConfig &group) {
       const auto snapshot = registry_->group_snapshot(group, millis());
       if (!snapshot.valid) return;
+      if (group_index >= group_slots_.size()) {
+        ESP_LOGE("nvs_adapter", "No free entity slot for group '%s': raise max_groups under elero_nvs", group.name);
+        return;
+      }
       const auto object_id = std::string("elero_group_") + group.id;
       group_names_[group_index] = display_name_(group.name, object_id, nullptr, &group);
       if (snapshot.type == DeviceType::LIGHT) {
-        auto *state = light_states_[DeviceRegistry::MAX_DEVICES + group_index];
+        auto *state = group_slots_[group_index].light;
         auto *shell = new NvsGroupLight(*registry_, group.id, *state);
         state->bind(shell);
         group_light_shells_[group_index] = shell;
-        App.register_light(state, group_names_[group_index].c_str(), fnv1_hash(object_id), 0);
+        state->expose(group_names_[group_index].c_str(), fnv1_hash(object_id));
       } else {
-        auto *shell = new NvsGroupCover(*registry_, group.id);
+        auto *shell = group_slots_[group_index].cover;
+        shell->bind(*registry_, group.id);
         group_shells_[group_index] = shell;
-        App.register_cover(shell, group_names_[group_index].c_str(), fnv1_hash(object_id), 0);
+        shell->expose(group_names_[group_index].c_str(), fnv1_hash(object_id));
         shell->sync_and_publish(snapshot);
       }
       ++group_index;
@@ -188,6 +227,15 @@ class NvsAdapter : public Component, public OutputAdapter {
   }
 
  private:
+  struct CoverSlot {
+    NvsCoverSlot *cover;
+    std::array<NvsButtonSlot *, ELERO_COVER_ACTIONS.size()> buttons;
+  };
+  struct GroupSlot {
+    NvsGroupCover *cover;
+    NvsLightState *light;
+  };
+
   static std::string device_id_(const NvsDeviceConfig &cfg) {
     return std::string("elero_") + device_type_str(cfg.type) + "_" + hex_str(cfg.dst_address);
   }
@@ -211,29 +259,29 @@ class NvsAdapter : public Component, public OutputAdapter {
     return std::string(name) + " (" + suffix + ")";
   }
 
-  void create_cover_(Device *dev, size_t slot_index) {
-    auto *shell = new EspCoverShell();  // Firmware-lifetime entity
+  void create_cover_(Device *dev, size_t slot_index, const CoverSlot &slot) {
+    auto *shell = slot.cover;
     shell->set_registry(registry_);
     shell->set_device(dev);
 
     cover_shells_[slot_index] = shell;
     // EntityBase retains a StringRef: keep the boot name alive and immutable
     // even if the registry config is edited before the required reboot.
-    App.register_cover(shell, names_[slot_index].c_str(), fnv1_hash(device_id_(dev->config)), 0);
+    shell->expose(names_[slot_index].c_str(), fnv1_hash(device_id_(dev->config)));
     // Covers have no periodic work; initialize directly after binding.
     shell->setup();
 
     for (size_t i = 0; i < ELERO_COVER_ACTIONS.size(); ++i) {
       const auto &action = ELERO_COVER_ACTIONS[i];
-      auto *button = new EspCoverActionButton(*registry_, dev->config.dst_address, action.action);
+      auto *button = slot.buttons[i];
+      button->bind(*registry_, dev->config.dst_address, action.action);
       button_names_[slot_index][i] = names_[slot_index] + " " + action.name;
       const auto object_id = std::string("elero_cover_") + hex_str(dev->config.dst_address) + "_" + action.action;
-      App.register_button(button, button_names_[slot_index][i].c_str(), fnv1_hash(object_id), 0);
+      button->expose(button_names_[slot_index][i].c_str(), fnv1_hash(object_id));
     }
   }
 
-  void create_light_(Device *dev, size_t slot_index) {
-    auto *state = light_states_[slot_index];
+  void create_light_(Device *dev, size_t slot_index, NvsLightState *state) {
     auto *output = new EspLightShell();
     state->bind(output);
     output->set_registry(registry_);
@@ -245,17 +293,20 @@ class NvsAdapter : public Component, public OutputAdapter {
     output->set_light_state(state);
 
     light_shells_[slot_index] = output;
-    App.register_light(state, names_[slot_index].c_str(), fnv1_hash(device_id_(dev->config)), 0);
+    state->expose(names_[slot_index].c_str(), fnv1_hash(device_id_(dev->config)));
     LegacyLightPreference::migrate(dev->config.name, *state);
   }
 
 #ifdef ELERO_RSSI_CLASS
+  std::vector<DiagnosticSlot> diagnostic_slots_;
   std::array<NativeDiagnostics *, DeviceRegistry::MAX_DEVICES> diagnostics_{};
 #endif
+  std::vector<CoverSlot> cover_slots_;
+  std::vector<NvsLightState *> light_slots_;
+  std::vector<GroupSlot> group_slots_;
   DeviceRegistry *registry_{nullptr};
   std::array<EspCoverShell *, DeviceRegistry::MAX_DEVICES> cover_shells_{};
   std::array<EspLightShell *, DeviceRegistry::MAX_DEVICES> light_shells_{};
-  std::array<NvsLightState *, DeviceRegistry::MAX_DEVICES + DeviceRegistry::MAX_GROUPS> light_states_{};
   std::array<std::string, DeviceRegistry::MAX_DEVICES> names_{};
   // EntityBase retains StringRef names; keep each boot name alive and immutable.
   std::array<std::array<std::string, ELERO_COVER_ACTIONS.size()>, DeviceRegistry::MAX_DEVICES> button_names_{};

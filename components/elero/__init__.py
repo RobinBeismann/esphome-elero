@@ -2,8 +2,9 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import pins
 from esphome.components import spi
-from esphome.const import CONF_ID
+from esphome.const import CONF_DISABLED_BY_DEFAULT, CONF_ID, CONF_INTERNAL, CONF_NAME
 from esphome.core import CORE
+from esphome.core.entity_helpers import queue_entity_register, setup_entity
 
 DEPENDENCIES = ["spi"]
 
@@ -72,7 +73,7 @@ def _validate_sx1276_pins(config):
 
 
 CONFIG_SCHEMA = cv.All(
-    cv.require_esphome_version(2026, 10, 2),
+    cv.require_esphome_version(2026, 12, 0),
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(elero),
@@ -208,7 +209,9 @@ async def to_code(config):
             sens_var_id = cv.declare_id(sensor.Sensor)(f"elero_{sensor_id}")
             sens = cg.new_Pvariable(sens_var_id)
             CORE.register_platform_component("sensor", sens)
-            cg.add(cg.App.register_sensor(sens, name, 0, 0))
-            cg.add(sens.set_internal(True))
+            # ESPHome 2026.12 removed App.register_sensor(): the entity lists are generated.
+            entity_config = {CONF_NAME: name, CONF_DISABLED_BY_DEFAULT: False, CONF_INTERNAL: True}
+            queue_entity_register("sensor", entity_config)
+            await setup_entity(sens, entity_config, "sensor")
             cg.add(sens.set_accuracy_decimals(0))
             cg.add(getattr(var, setter)(sens))
