@@ -1,0 +1,26 @@
+external_components:
+  - source: github://RobinBeismann/esphome-elero@unitec-868
+
+logger:
+  level: DEBUG
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+elero:
+  cs_pin: GPIO5
+  gdo0_pin: GPIO26
+  freq0: 0xc0
+  freq1: 0x71
+  freq2: 0x21
+
+cover:
+  - platform: elero
+    remote_type: unitec
+    name: Test
+    # Copy these from the "Unknown remote" line in the log
+    remote_address: 0x000001
+    blind_address: 0x21
+    channel: 33

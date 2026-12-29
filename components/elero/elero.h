@@ -4,6 +4,7 @@
 #include "esphome/core/preferences.h"
 #include "esphome/components/spi/spi.h"
 #include "esphome/components/elero/cc1101.h"
+#include <vector>
 
 // All encryption/decryption structures copied from https://github.com/QuadCorei8085/elero_protocol/ (MIT)
 // All remote handling based on code from https://github.com/stanleypa/eleropy (GPLv3)
@@ -37,6 +38,14 @@ static const uint8_t ELERO_STATE_BOTTOM_TILT = 0x0f;
 static const uint8_t ELERO_STATE_OFF = 0x0f;
 static const uint8_t ELERO_STATE_ON = 0x10;
 
+// Remote button frames ("selector" frames). They address the blind with a single byte
+// instead of a 3 byte address, so a frame with one destination has len=27, not len=29.
+static const uint8_t ELERO_TYPE_BUTTON = 0x44;
+static const uint8_t ELERO_TYPE_BUTTON_GROUP = 0x45; // used by the UniTec-868
+static const uint8_t ELERO_TYPE_SHORT_MAX = 0x60;    // types up to this use 1 byte destinations
+
+static const uint16_t ELERO_CODE_MULTIPLIER = 0x708f;
+
 static const uint8_t ELERO_MAX_PACKET_SIZE = 57; // according to FCC documents
 
 static const uint32_t ELERO_POLL_INTERVAL_MOVING = 2000;  // poll every two seconds while moving
@@ -54,6 +63,7 @@ typedef struct {
   uint8_t pck_inf[2];
   uint8_t hop;
   uint8_t payload[10];
+  uint16_t seed_constant; // code = seed_constant - counter * 0x708f
 } t_elero_command;
 
 class EleroCover;
@@ -101,7 +111,8 @@ class Elero : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARIT
   void xor_2byte_in_array_decode(uint8_t* msg, uint8_t xor0, uint8_t xor1);
   void encode_nibbles(uint8_t* msg);
   void decode_nibbles(uint8_t* msg, uint8_t len);
-  void msg_decode(uint8_t *msg);
+  uint16_t msg_decode(uint8_t *msg);
+  void log_raw(const char *prefix, const uint8_t *data, uint8_t len);
   void msg_encode(uint8_t* msg);
  
  
@@ -113,7 +124,7 @@ class Elero : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARIT
   uint8_t freq2_{0x21};
   InternalGPIOPin *gdo0_pin_{nullptr};
   ISRInternalGPIOPin gdo0_irq_pin_{nullptr};
-  std::map<uint32_t, EleroCover*> address_to_cover_mapping_;
+  std::vector<EleroCover*> covers_;
 };
 
 }  // namespace elero

@@ -76,6 +76,7 @@ cover:
   * `freq2`: Tune the frequency value set in the FREQ2 register if different from `0x21` (Optional)
 
 ### Section cover
+  * `remote_type`: `tempotel` (default) or `unitec`. Selects the default values of the options below, see [UniTec-868](#unitec-868) (Optional)
   * `blind_address`: The address of the blind you would like to control
   * `channel`: The channel of the blind you would like to control
   * `remote_address`: The address of the remote to simulate
@@ -94,6 +95,7 @@ cover:
   * `command_up`: Configure the command sent for opening the blind if different from `0x20` (Optional)
   * `command_down`: Configure the command sent for closing the blind if different from `0x40` (Optional)
   * `command_tilt`: Configure the command sent for tilting the blind if different from `0x24` (Optional)
+  * `seed_constant`: Constant of the rolling code. Learned automatically for remotes with `pck_inf1` <= `0x60` (Optional)
 
 ## Getting the blind address and other values
 
@@ -121,6 +123,60 @@ You need to have an existing remote control configure and connected to to your b
   You are looking for packets with `len=29`. Those with `len=27` are something else (don't know what).
 
   4. Add all required information to the configuration file and check. Your blinds should start moving.
+
+## UniTec-868
+
+**Status: experimental.** Frames built by this component are identical to captured ones, but this
+implementation has not been confirmed on a real blind yet.
+
+The UniTec-868 differs from the TempoTel 2:
+
+  * It sends `typ=0x45` frames. These select the blind with one byte instead of a three byte
+    address, so they have `len=27` instead of `len=29`.
+  * The code that scrambles the payload is `seed_constant - cnt * 0x708f`. The constant differs
+    between remotes. It can be calculated from every received frame, so the component learns it,
+    together with the counter, whenever you press a button on the real remote.
+  * All blinds may use the same `blind_address` (`0x21`). They differ in the `remote_address`.
+
+### Setup
+
+  1. Start with a dummy cover using `remote_type: unitec`, `blind_address: 0x21`, `channel: 33`
+     and `remote_address: 0x000001`. Set the log level to `DEBUG`.
+  2. Press UP, STOP and DOWN on the remote. Look for a line starting with `Unknown remote`, it
+     contains the configuration values. If nothing is received, tune `freq0` first, see
+     [Troubleshooting](#troubleshooting).
+  3. Copy the values to the cover. `remote_type: unitec` already sets `pck_inf1: 0x45`,
+     `pck_inf2: 0x10`, `payload_2: 0x02` and `poll_interval: never`. Add the others only if your
+     log shows different values. Repeat for every remote.
+  ```
+  cover:
+    - platform: elero
+      remote_type: unitec
+      name: Wohnzimmer
+      remote_address: 0x8aa801
+      blind_address: 0x21
+      channel: 33
+      open_duration: 25s
+      close_duration: 22s
+  ```
+  4. Flash, then **press a button on the real remote once** before sending the first command. The
+     log shows `Remote 0x... sent command ...: counter now ...`. Counter and constant are stored
+     and survive a reboot.
+
+### Notes
+
+  * Every command sent advances the rolling code. If the real remote is ignored after using this
+    component, press it a few times until it caught up. For the same reason, polling is disabled.
+  * If a blind stops reacting to this component, press a button on its real remote to synchronise.
+  * Without status messages, position and state are based on `open_duration` and `close_duration`.
+    Buttons pressed on the real remote are tracked as well.
+  * Frames with `typ=0xca` are status messages *from the blind to the remote*, not commands: `src`
+    is the blind, `dst` the remote and the second to last payload byte the state (e.g. `0x0a` moving
+    up, `0x0b` moving down). Do not use their values for the commands.
+
+The frame format and the seed formula were first worked out by
+[hz47/esphome-elero-unitec](https://github.com/hz47/esphome-elero-unitec) (GPLv3), which also has
+tools to find `freq0` for modules with a frequency offset.
 
 ## Position Control
 

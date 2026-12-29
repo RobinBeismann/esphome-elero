@@ -210,6 +210,9 @@ bool Elero::transmit() {
     return false;
   }
 
+  // A frame received just before would otherwise be mistaken for "TX done". It is not
+  // lost: the end of our own transmission sets the flag again and loop() reads the FIFO.
+  this->received_ = false;
   this->write_burst(CC1101_TXFIFO, this->msg_tx_, this->msg_tx_[0] + 1);
   this->write_cmd(CC1101_STX);
 
@@ -387,11 +390,21 @@ void Elero::decode_nibbles(uint8_t* msg, uint8_t len)
   }
 }
 
-void Elero::msg_decode(uint8_t *msg) {
+// Returns the code the sender used to scramble the message
+uint16_t Elero::msg_decode(uint8_t *msg) {
   decode_nibbles(msg, 8);
   sub_r20_from_nibbles(msg, 0xFE, 0, 2);
+  uint16_t code = ((uint16_t)msg[0] << 8) | msg[1];
   xor_2byte_in_array_decode(msg, msg[0], msg[1]);
   sub_r20_from_nibbles(msg, 0xBA, 2, 8);
+  return code;
+}
+
+void Elero::log_raw(const char *prefix, const uint8_t *data, uint8_t len) {
+  char buf[CC1101_FIFO_LENGTH * 2 + 1] = {0};
+  for(uint8_t i=0; (i<len) && (i<CC1101_FIFO_LENGTH); i++)
+    snprintf(&buf[i * 2], 3, "%02x", data[i]);
+  ESP_LOGD(TAG, "%s: %s", prefix, buf);
 }
 
 void Elero::msg_encode(uint8_t* msg) {
@@ -410,6 +423,7 @@ void Elero::interpret_msg() {
     ESP_LOGE(TAG, "Received invalid packet: too long (%d)", length);
     return;
   }
+  this->log_raw("raw rx", this->msg_rx_, length + 3);
 
   uint8_t cnt = this->msg_rx_[1];
   uint8_t typ = this->msg_rx_[2];
@@ -423,7 +437,10 @@ void Elero::interpret_msg() {
   uint8_t num_dests = this->msg_rx_[16];
   uint32_t dst;
   uint8_t dests_len;
-  if(typ > 0x60) {
+  // 26 bytes are fixed, the rest is the destination list. The type decides about the size
+  // of an address, but some types > 0x60 (e.g. 0x70, 0xd4 while pairing) are short as well.
+  bool short_dest = (typ <= ELERO_TYPE_SHORT_MAX) || ((num_dests > 0) && (length == 26 + num_dests));
+  if(!short_dest) {
     dests_len = this->msg_rx_[16] * 3;
     dst = ((uint32_t)this->msg_rx_[17] << 16) | ((uint32_t)this->msg_rx_[18] << 8) | (this->msg_rx_[19]);
   } else {
@@ -432,8 +449,8 @@ void Elero::interpret_msg() {
   }
 
   // Sanity check
-  if(dests_len + 15 > CC1101_FIFO_LENGTH) {
-    ESP_LOGE(TAG, "Received invalid packet: dests_len too long (%d)", dests_len);
+  if(length < 26 + dests_len) {
+    ESP_LOGD(TAG, "Ignoring packet: too short (%d) for %d destinations of type 0x%02x", length, num_dests, typ);
     return;
   }
 
@@ -447,33 +464,57 @@ void Elero::interpret_msg() {
   else
     rssi = (float)((this->msg_rx_[length+1])/2-74);
   uint8_t *payload = &this->msg_rx_[19 + dests_len];
-  msg_decode(payload);
+  uint16_t code = msg_decode(payload);
   ESP_LOGD(TAG, "rcv'd: len=%02d, cnt=%02d, typ=0x%02x, typ2=0x%02x, hop=0x%02x, syst=0x%02x, chl=%02d, src=0x%06x, bwd=0x%06x, fwd=0x%06x, #dst=%02d, dst=0x%06x, rssi=%2.1f, lqi=%2d, crc=%2d, payload=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]", length, cnt, typ, typ2, hop, syst, chl, src, bwd, fwd, num_dests, dst, rssi, lqi, crc, payload1, payload2, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7]);
+
+  if(!crc)
+    return;
 
   if((typ == 0xca) || (typ == 0xc9)) { // Status message from a blind
     // Check if we know the blind
     // status = payload[6]
-    auto search = this->address_to_cover_mapping_.find(src);
-    if(search != this->address_to_cover_mapping_.end()) {
-      search->second->set_rx_state(payload[6]);
+    for(auto *cover : this->covers_) {
+      // The blind address of short frames is only a selector, but a blind sends
+      // its status to the address of the remote.
+      if(cover->uses_short_frames() ? (dst == cover->get_remote_address()) : (src == cover->get_blind_address()))
+        cover->set_rx_state(payload[6]);
+    }
+  } else if(((typ == ELERO_TYPE_BUTTON) || (typ == ELERO_TYPE_BUTTON_GROUP)) && (src == bwd)) {
+    // Sent by a remote directly, not forwarded by a blind (these have bwd != src)
+    uint16_t seed_constant = code + cnt * ELERO_CODE_MULTIPLIER;
+    bool known = false;
+    for(auto *cover : this->covers_) {
+      if(cover->uses_short_frames() && (cover->get_remote_address() == src)) {
+        cover->on_remote_frame(cnt, seed_constant, payload[2]);
+        known = true;
+      }
+    }
+    if(!known) {
+      ESP_LOGI(TAG, "Unknown remote, command 0x%02x. Configuration: remote_address: 0x%06x, blind_address: 0x%02x, channel: %d, pck_inf1: 0x%02x, pck_inf2: 0x%02x, hop: 0x%02x, payload_1: 0x%02x, payload_2: 0x%02x, seed_constant: 0x%04x",
+               payload[2], (unsigned) src, (unsigned) dst, chl, typ, typ2, hop, payload1, payload2, seed_constant);
     }
   }
 }
 
 void Elero::register_cover(EleroCover *cover) {
-  uint32_t address = cover->get_blind_address();
-  if(this->address_to_cover_mapping_.find(address) != this->address_to_cover_mapping_.end()) {
-    ESP_LOGE(TAG, "A blind with this address is already registered - this is currently not supported");
-    return;
+  // UniTec-868 blinds share the same blind address, they only differ in the remote address
+  for(auto *other : this->covers_) {
+    if((other->get_blind_address() == cover->get_blind_address()) &&
+       (!cover->uses_short_frames() || (other->get_remote_address() == cover->get_remote_address()))) {
+      ESP_LOGE(TAG, "A blind with this address is already registered - this is currently not supported");
+      return;
+    }
   }
-  this->address_to_cover_mapping_.insert({address, cover});
-  cover->set_poll_offset((this->address_to_cover_mapping_.size() - 1) * 5000);
+  this->covers_.push_back(cover);
+  cover->set_poll_offset((this->covers_.size() - 1) * 5000);
 }
 
 bool Elero::send_command(t_elero_command *cmd) {
   ESP_LOGVV(TAG, "send_command called");
-  uint16_t code = (0x00 - (cmd->counter * 0x708f)) & 0xffff;
-  this->msg_tx_[0] = 0x1d; // message length
+  uint16_t code = (cmd->seed_constant - (cmd->counter * ELERO_CODE_MULTIPLIER)) & 0xffff;
+  bool short_dest = cmd->pck_inf[0] <= ELERO_TYPE_SHORT_MAX;
+  uint8_t dests_len = short_dest ? 1 : 3;
+  this->msg_tx_[0] = 26 + dests_len; // message length
   this->msg_tx_[1] = cmd->counter; // message counter
   this->msg_tx_[2] = cmd->pck_inf[0];
   this->msg_tx_[3] = cmd->pck_inf[1];
@@ -490,18 +531,24 @@ bool Elero::send_command(t_elero_command *cmd) {
   this->msg_tx_[14] = ((cmd->remote_addr >> 8) & 0xff);
   this->msg_tx_[15] =((cmd->remote_addr) & 0xff);
   this->msg_tx_[16] = 0x01; // destination count
-  this->msg_tx_[17] = ((cmd->blind_addr >> 16) & 0xff); // blind address
-  this->msg_tx_[18] = ((cmd->blind_addr >> 8) & 0xff);
-  this->msg_tx_[19] = ((cmd->blind_addr) & 0xff);
+  if(short_dest) {
+    this->msg_tx_[17] = ((cmd->blind_addr) & 0xff); // blind selector
+  } else {
+    this->msg_tx_[17] = ((cmd->blind_addr >> 16) & 0xff); // blind address
+    this->msg_tx_[18] = ((cmd->blind_addr >> 8) & 0xff);
+    this->msg_tx_[19] = ((cmd->blind_addr) & 0xff);
+  }
+  uint8_t *data = &this->msg_tx_[17 + dests_len];
   for(int i=0; i<10; i++)
-    this->msg_tx_[20 + i] = cmd->payload[i];
-  this->msg_tx_[22] = ((code >> 8) & 0xff);
-  this->msg_tx_[23] = (code & 0xff);
+    data[i] = cmd->payload[i];
 
-  uint8_t *payload = &this->msg_tx_[22];
+  uint8_t *payload = &data[2];
+  payload[0] = ((code >> 8) & 0xff);
+  payload[1] = (code & 0xff);
   msg_encode(payload);
 
-  ESP_LOGV(TAG, "send: len=%02d, cnt=%02d, typ=0x%02x, typ2=0x%02x, hop=0x%02x, syst=0x%02x, chl=%02d, src=0x%02x%02x%02x, bwd=0x%02x%02x%02x, fwd=0x%02x%02x%02x, #dst=%02d, dst=0x%02x%02x%02x, payload=[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]", this->msg_tx_[0], this->msg_tx_[1], this->msg_tx_[2], this->msg_tx_[3], this->msg_tx_[4], this->msg_tx_[5], this->msg_tx_[6], this->msg_tx_[7], this->msg_tx_[8], this->msg_tx_[9], this->msg_tx_[10], this->msg_tx_[11], this->msg_tx_[12], this->msg_tx_[13], this->msg_tx_[14], this->msg_tx_[15], this->msg_tx_[16], this->msg_tx_[17], this->msg_tx_[18], this->msg_tx_[19], this->msg_tx_[20], this->msg_tx_[21], this->msg_tx_[22], this->msg_tx_[23], this->msg_tx_[24], this->msg_tx_[25], this->msg_tx_[26], this->msg_tx_[27], this->msg_tx_[28], this->msg_tx_[29]);
+  ESP_LOGD(TAG, "send: cnt=%d, typ=0x%02x, src=0x%06x, dst=0x%06x, command=0x%02x", cmd->counter, cmd->pck_inf[0], (unsigned) cmd->remote_addr, (unsigned) cmd->blind_addr, cmd->payload[4]);
+  this->log_raw("raw tx", this->msg_tx_, this->msg_tx_[0] + 1);
   return transmit();
 }
 

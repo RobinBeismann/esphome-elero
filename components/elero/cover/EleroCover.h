@@ -2,12 +2,20 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/automation.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/cover/cover.h"
 #include "esphome/components/elero/elero.h"
 #include <queue>
 
 namespace esphome {
 namespace elero {
+
+// Rolling code state, kept across reboots
+struct EleroRollingCode {
+  uint16_t seed_constant;
+  uint8_t counter;
+  uint8_t learned;
+};
 
 class EleroCover : public cover::Cover, public Component {
  public:
@@ -38,6 +46,11 @@ class EleroCover : public cover::Cover, public Component {
   void set_poll_interval(uint32_t intvl) { this->poll_intvl_ = intvl; }
   uint32_t get_blind_address() { return this->command_.blind_addr; }
   void set_supports_tilt(bool tilt) { this->supports_tilt_ = tilt; }
+  void set_seed_constant(uint16_t seed) { this->command_.seed_constant = seed; }
+  uint32_t get_remote_address() { return this->command_.remote_addr; }
+  bool uses_short_frames() { return this->command_.pck_inf[0] <= ELERO_TYPE_SHORT_MAX; }
+  // The real remote sent a command
+  void on_remote_frame(uint8_t counter, uint16_t seed_constant, uint8_t command);
   void set_rx_state(uint8_t state);
   void handle_commands(uint32_t now);
   void recompute_position();
@@ -47,6 +60,9 @@ class EleroCover : public cover::Cover, public Component {
  protected:
   void control(const cover::CoverCall &call) override;
   void increase_counter();
+  void save_rolling_code(bool sync);
+  void set_moving(cover::CoverOperation dir);
+  bool is_polled() { return this->poll_intvl_ != UINT32_MAX; }
 
   t_elero_command command_ = {
     .counter = 1,
@@ -71,6 +87,10 @@ class EleroCover : public cover::Cover, public Component {
   std::queue<uint8_t> commands_to_send_;
   uint8_t send_retries_{0};
   uint8_t send_packets_{0};
+  ESPPreferenceObject rolling_code_pref_;
+  bool code_learned_{false};
+  bool remote_seen_{false};
+  uint8_t last_remote_counter_{0};
   cover::CoverOperation last_operation_{cover::COVER_OPERATION_OPENING};
 };
 

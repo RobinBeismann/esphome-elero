@@ -10,10 +10,26 @@ static const char *const TAG = "elero.cover";
 
 void EleroCover::dump_config() {
   LOG_COVER("", "Elero Cover", this);
+  ESP_LOGCONFIG(TAG, "  Remote address: 0x%06x, blind address: 0x%06x", (unsigned) this->command_.remote_addr, (unsigned) this->command_.blind_addr);
+  if(this->uses_short_frames()) {
+    ESP_LOGCONFIG(TAG, "  Seed constant: 0x%04x (%s), next counter: %d", this->command_.seed_constant,
+                  this->code_learned_ ? "learned from remote" : "configured, press a button on the remote to learn it", this->command_.counter);
+  }
 }
 
 void EleroCover::setup() {
   this->parent_->register_cover(this);
+  if(this->uses_short_frames()) {
+    this->rolling_code_pref_ = global_preferences->make_preference<EleroRollingCode>(this->command_.remote_addr ^ 0x656c6572, true);
+    EleroRollingCode saved;
+    if(this->rolling_code_pref_.load(&saved)) {
+      this->command_.counter = saved.counter;
+      if(saved.learned) {
+        this->command_.seed_constant = saved.seed_constant;
+        this->code_learned_ = true;
+      }
+    }
+  }
   auto restore = this->restore_state_();
   if (restore.has_value()) {
     restore->apply(this);
@@ -26,12 +42,12 @@ void EleroCover::setup() {
 void EleroCover::loop() {
   uint32_t intvl = this->poll_intvl_;
   uint32_t now = millis();
-  if(this->current_operation != COVER_OPERATION_IDLE) {
+  if((this->current_operation != COVER_OPERATION_IDLE) && this->is_polled()) {
     if((now - ELERO_TIMEOUT_MOVEMENT) < this->movement_start_) // do not poll frequently for an extended period of time
       intvl = ELERO_POLL_INTERVAL_MOVING;
   }
 
-  if((now > this->poll_offset_) && (now - this->poll_offset_ - this->last_poll_) > intvl) {
+  if(this->is_polled() && (now > this->poll_offset_) && (now - this->poll_offset_ - this->last_poll_) > intvl) {
     this->commands_to_send_.push(this->command_check_);
     this->last_poll_ = now - this->poll_offset_;
   }
@@ -44,12 +60,24 @@ void EleroCover::loop() {
       this->commands_to_send_.push(this->command_stop_);
       this->current_operation = COVER_OPERATION_IDLE;
       this->target_position_ = COVER_OPEN;
+      this->publish_state();
     }
 
     // Publish position every second
     if(now - this->last_publish_ > 1000) {
       this->publish_state(false);
       this->last_publish_ = now;
+    }
+  }
+
+  // Without polling, nothing tells us that the blind reached its end position
+  if((this->current_operation != COVER_OPERATION_IDLE) && !this->is_polled()) {
+    float end = this->current_operation == COVER_OPERATION_OPENING ? COVER_OPEN : COVER_CLOSED;
+    bool timed = (this->open_duration_ > 0) && (this->close_duration_ > 0);
+    if((timed && (this->position == end)) || (now - this->movement_start_ > ELERO_TIMEOUT_MOVEMENT)) {
+      this->position = end;
+      this->current_operation = COVER_OPERATION_IDLE;
+      this->publish_state();
     }
   }
 }
@@ -79,9 +107,11 @@ void EleroCover::handle_commands(uint32_t now) {
         this->send_packets_++;
         this->send_retries_ = 0;
         if(this->send_packets_ >= ELERO_SEND_PACKETS) {
+          bool check = this->commands_to_send_.front() == this->command_check_;
           this->commands_to_send_.pop();
           this->send_packets_ = 0;
           this->increase_counter();
+          this->save_rolling_code(!check);
         }
       } else {
         ESP_LOGD(TAG, "Retry #%d for blind 0x%02x", this->send_retries_, this->command_.blind_addr);
@@ -167,6 +197,47 @@ void EleroCover::increase_counter() {
     this->command_.counter += 1;
 }
 
+void EleroCover::save_rolling_code(bool sync) {
+  if(!this->uses_short_frames())
+    return;
+  EleroRollingCode state = {this->command_.seed_constant, this->command_.counter, this->code_learned_};
+  this->rolling_code_pref_.save(&state);
+  // Write it right now, an outdated counter after a power loss makes the blind ignore us
+  if(sync)
+    global_preferences->sync();
+}
+
+void EleroCover::on_remote_frame(uint8_t counter, uint16_t seed_constant, uint8_t command) {
+  // The remote sends every command multiple times
+  if(this->remote_seen_ && (counter == this->last_remote_counter_))
+    return;
+  this->remote_seen_ = true;
+  this->last_remote_counter_ = counter;
+
+  // Continue where the remote left off
+  this->command_.counter = counter;
+  this->increase_counter();
+  this->command_.seed_constant = seed_constant;
+  this->code_learned_ = true;
+  this->save_rolling_code(true);
+  ESP_LOGI(TAG, "Remote 0x%06x sent command 0x%02x: counter now %d, seed constant 0x%04x", (unsigned) this->command_.remote_addr, command, this->command_.counter, seed_constant);
+
+  // Whoever pressed the button wins over anything we still wanted to send
+  std::queue<uint8_t>().swap(this->commands_to_send_);
+  this->send_packets_ = 0;
+  this->send_retries_ = 0;
+
+  if(command == this->command_up_) {
+    this->target_position_ = COVER_OPEN;
+    this->set_moving(COVER_OPERATION_OPENING);
+  } else if(command == this->command_down_) {
+    this->target_position_ = COVER_CLOSED;
+    this->set_moving(COVER_OPERATION_CLOSING);
+  } else if(command == this->command_stop_) {
+    this->set_moving(COVER_OPERATION_IDLE);
+  }
+}
+
 void EleroCover::control(const cover::CoverCall &call) {
   if (call.get_stop()) {
     this->start_movement(COVER_OPERATION_IDLE);
@@ -212,20 +283,23 @@ void EleroCover::start_movement(CoverOperation dir) {
     case COVER_OPERATION_OPENING:
       ESP_LOGV(TAG, "Sending OPEN command");
       this->commands_to_send_.push(this->command_up_);
-      // Reset tilt state on movement
-      this->tilt = 0.0;
-      this->last_operation_ = COVER_OPERATION_OPENING;
     break;
     case COVER_OPERATION_CLOSING:
       ESP_LOGV(TAG, "Sending CLOSE command");
       this->commands_to_send_.push(this->command_down_);
-      // Reset tilt state on movement
-      this->tilt = 0.0;
-      this->last_operation_ = COVER_OPERATION_CLOSING;
     break;
     case COVER_OPERATION_IDLE:
       this->commands_to_send_.push(this->command_stop_);
     break;
+  }
+  this->set_moving(dir);
+}
+
+void EleroCover::set_moving(CoverOperation dir) {
+  if(dir != COVER_OPERATION_IDLE) {
+    // Reset tilt state on movement
+    this->tilt = 0.0;
+    this->last_operation_ = dir;
   }
 
   if(dir == this->current_operation)

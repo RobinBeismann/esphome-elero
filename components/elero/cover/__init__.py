@@ -22,6 +22,21 @@ CONF_COMMAND_CHECK = "command_check"
 CONF_COMMAND_TILT = "command_tilt"
 CONF_POLL_INTERVAL = "poll_interval"
 CONF_SUPPORTS_TILT = "supports_tilt"
+CONF_REMOTE_TYPE = "remote_type"
+CONF_SEED_CONSTANT = "seed_constant"
+
+# Defaults that differ from the TempoTel 2
+REMOTE_TYPES = {
+    "tempotel": {},
+    "unitec": {
+        CONF_PCKINF_1: 0x45,
+        CONF_PCKINF_2: 0x10,
+        CONF_PAYLOAD_2: 0x02,
+        CONF_SEED_CONSTANT: 0x4751,
+        # Every poll advances the rolling code and leaves the real remote behind
+        CONF_POLL_INTERVAL: "never",
+    },
+}
 
 EleroCover = elero_ns.class_("EleroCover", cover.Cover, cg.Component)
 
@@ -30,8 +45,29 @@ def poll_interval(value):
         return 4294967295  # uint32_t max
     return cv.positive_time_period_milliseconds(value)
 
-CONFIG_SCHEMA = cover.cover_schema(EleroCover).extend(
+def apply_remote_type(config):
+    if not isinstance(config, dict):
+        return config
+    remote_type = str(config.get(CONF_REMOTE_TYPE, "tempotel")).lower()
+    config = config.copy()
+    for key, value in REMOTE_TYPES.get(remote_type, {}).items():
+        config.setdefault(key, value)
+    return config
+
+
+def validate_blind_address(config):
+    # Frame types up to 0x60 use a single byte to select the blind
+    if config[CONF_PCKINF_1] <= 0x60 and config[CONF_BLIND_ADDRESS] > 0xff:
+        raise cv.Invalid(
+            f"With {CONF_PCKINF_1} <= 0x60, the blind address is a single byte (max. 0xff)",
+            path=[CONF_BLIND_ADDRESS],
+        )
+    return config
+
+
+BASE_SCHEMA = cover.cover_schema(EleroCover).extend(
     {
+        cv.Optional(CONF_REMOTE_TYPE, default="tempotel"): cv.one_of(*REMOTE_TYPES, lower=True),
         cv.GenerateID(CONF_ELERO_ID): cv.use_id(elero),
         cv.Required(CONF_BLIND_ADDRESS): cv.hex_int_range(min=0x0, max=0xffffff),
         cv.Required(CONF_CHANNEL): cv.int_range(min=0, max=255),
@@ -50,8 +86,11 @@ CONFIG_SCHEMA = cover.cover_schema(EleroCover).extend(
         cv.Optional(CONF_COMMAND_CHECK, default=0x00): cv.hex_int_range(min=0x0, max=0xff),
         cv.Optional(CONF_COMMAND_TILT, default=0x24): cv.hex_int_range(min=0x0, max=0xff),
         cv.Optional(CONF_SUPPORTS_TILT, default=False): cv.boolean,
+        cv.Optional(CONF_SEED_CONSTANT, default=0x0000): cv.hex_int_range(min=0x0, max=0xffff),
     }
 ).extend(cv.COMPONENT_SCHEMA)
+
+CONFIG_SCHEMA = cv.All(apply_remote_type, BASE_SCHEMA, validate_blind_address)
 
 
 async def to_code(config):
@@ -77,3 +116,4 @@ async def to_code(config):
     cg.add(var.set_command_tilt(config[CONF_COMMAND_TILT]))
     cg.add(var.set_poll_interval(config[CONF_POLL_INTERVAL]))
     cg.add(var.set_supports_tilt(config[CONF_SUPPORTS_TILT]))
+    cg.add(var.set_seed_constant(config[CONF_SEED_CONSTANT]))
